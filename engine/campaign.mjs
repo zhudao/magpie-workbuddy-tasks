@@ -746,7 +746,7 @@ export async function runCampaignTasks(acct, opts = {}) {
     return { ok: false, earned: 0, logs: ["国际版不适用国内运营活动任务"], actions, unavailable, state: null };
   }
   if (acct?.enterpriseId || acct?.isApiKey) {
-    return { ok: true, earned: 0, logs: ["企业版账号无成长体系，跳过"], actions, unavailable, state: null };
+    return { ok: true, skipped: true, earned: 0, logs: ["企业版账号无成长体系，跳过"], actions, unavailable, state: null };
   }
 
   const sel = campaignSelection(opts.codes, emit);
@@ -756,6 +756,7 @@ export async function runCampaignTasks(acct, opts = {}) {
     emit("☕️ 勾选的任务里没有运营活动任务（活动任务勾选格式：<活动code>:<任务code>），本腿跳过");
     return {
       ok: true,
+      skipped: true,
       earned: 0,
       logs,
       actions,
@@ -1006,8 +1007,13 @@ export async function runCampaignTasks(acct, opts = {}) {
       .filter(Boolean);
     emit(`☕️ 活动任务本轮入账 ${earned} 积分${parts.length ? `（${parts.join("、")}）` : ""}`);
   }
+  const ok = !failed && !restricted;
+  const acted = actions.viewed.length > 0 || actions.fired.length > 0 || actions.claimed.length > 0 || earned > 0;
+  const skipped = ok && !acted;
+  if (skipped && !logs.length) emit("☕️ 活动任务当前无可做项，本轮跳过");
   const result = {
-    ok: !failed && !restricted,
+    ok,
+    ...(skipped ? { skipped: true } : {}),
     earned,
     logs,
     actions,

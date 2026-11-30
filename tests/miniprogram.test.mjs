@@ -408,7 +408,14 @@ test("runMiniProgramTasks：无任务 / 不支持的任务 → 空结果零请�
   const r1 = await runMiniProgramTasks(makeAcct(), {
     now: clock.now, sleep: clock.sleep, fetch: empty.fetchImpl, gap: GAP,
   });
-  assert.deepEqual(r1, { ok: true, logs: [], earnedCredit: 0, lit: 0, claimed: 0 });
+  assert.deepEqual(r1, {
+    ok: true,
+    skipped: true,
+    logs: ["📱 小程序任务清单为空，本轮跳过"],
+    earnedCredit: 0,
+    lit: 0,
+    claimed: 0,
+  });
   assert.equal(empty.calls.length, 1, "只有一次清单查询");
 
   // 清单里只有 web 任务（无 MP code）→ 拉一次后立即返回

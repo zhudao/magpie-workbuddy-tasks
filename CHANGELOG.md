@@ -1,5 +1,44 @@
 # 更新日志
 
+## 0.4.6 — 2026-11-30
+
+**看板「实时进度」空态新增 Chrome 离线恐龙风格像素小猫跑酷小游戏**。
+
+### 新增
+
+- **实时进度空闲小游戏（`dashboard/cat-runner.js`）**：
+  - 当没有批量任务或排程在跑时，利用「实时进度」卡片原有空白展示 Chrome 离线小恐龙风格的像素小猫跑酷游戏（方块小猫视觉灵感源自 `RMvdesi/obsidian-prism` 中的 Gemini 桌宠小猫，为独立净室原创实现）；画布日间保持透明与面板背景无缝融合，无外框与蓝色聚焦框，并自动跟随浅色 / 深色主题切换。
+  - 支持 `Space` / `↑` / `W` / 点击画布跳跃（长短按可变跳高、落地前预输入缓冲）、`↓` / `S` 下蹲或空中速降、仙人掌与 250 分解锁的扇翅翼龙障碍、`700` 分昼夜反色循环、`localStorage` 持久化最高分与 WebAudio 8-bit 像素音效开关。
+  - `dashboard/app.js` 在 3 秒轮询或 SSE 状态刷新期间复用已挂载的游戏实例不打断对局，有新任务启动时立即卸载释放资源，任务结束后支持点击「返回空闲」回到小游戏；键盘监听在弹窗打开或输入框聚焦时自动让路并暂停。
+
+### 自查
+
+- 全量测试 712 项用例（82 suites）全部通过（含 `dashboard-cat-runner`、`dashboard-css`、`release-consistency` 与 NAS 容器实机联调）。
+
+## 0.4.5 — 2026-11-30
+
+**空跑状态精准区分 `skip` + 放开 `growth` 可选排程 + 猫猫旅行自动接力循环**（社区 issue #13、issue #14）。
+
+### 修
+
+- **无可执行任务/未下发/零能量空跑不再虚报 `ok` /「完成」**（issue #13）：
+  - `engine/miniprogram.mjs`、`engine/travel.mjs`（夜猫子及旅行当日限额/无可领跳过）、`engine/buddy.mjs`、`engine/streak.mjs`、`engine/campaign.mjs`、`engine/tasks.mjs` 在未产生点亮、领奖或状态推进时返回 `skipped: true` 与明确的跳过说明。
+  - `engine/runner.mjs` 据此将步骤状态记为 `"skip"`（看板历史列显示「跳过」），不再写成 `"ok"` /「完成」。
+- **任务字段 `task_code || code` 兜底与未知新码日志提示**（issue #13）：
+  - `fetchTasks()` 与 `fetchMPTasks()` 统一兼容 `t.task_code || t.code || ""`；未知新码保留 `type`/`reward` 摘要，不伪造事件，服务端已完成时仍走只领奖兜底。
+
+### 新增
+
+- **成长任务 `growth` 支持可选小时窗口排程（默认留空 `[]`）**（issue #13）：
+  - `daemon.mjs` 的 `SCHEDULE_HOURS_LEGS` 纳入 `growth`（默认值 `hours.growth = []`，留空不自动触发），看板排程区新增「成长任务」小时输入框。
+- **猫猫旅行自动接力循环（默认关闭）**（issue #14）：
+  - 原排程面板「运行默认」更名为「运行设置」，新增「猫猫旅行自动接力」开关（`settings.travelRelay`，默认 `false`）。
+  - 开启后，当 `arrived` 领奖完成且未达今日上限时，同轮自动重新查询并续派下一趟；`daemon.mjs` 持久化记录 `state/travel-relay.json`，在 `scheduler && travelRelay` 启用时按服务端 `arrive_at` + 随机 `60–300s` 风控抖动自动触发下一轮领奖续派，直到 `daily_limit_reached` 当日停止、次日重置。
+
+### 自查
+
+- 全量测试 705 项用例（82 suites）全部通过（含 `issue13-empty-run-and-discovery`、`issue14-travel-relay`、`release-consistency` 与 NAS 容器实机联调）。
+
 ## 0.4.4 — 2026-11-28
 
 **修复猫猫旅行 `no unclaimed travel` 误冻结账号 + 看板顶栏 GitHub 入口**（社区 issue #10 / PR #11 by `@WW-shan`）。

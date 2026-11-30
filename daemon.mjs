@@ -79,9 +79,9 @@ import { beijingDateKey, beijingHour, DEFAULT_GAP_MS, MIN_UPSTREAM_GAP_MS } from
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const VERSION = (() => {
   try {
-    return String(JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8")).version || "0.4.4")
+    return String(JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8")).version || "0.4.6")
   } catch {
-    return "0.4.4"
+    return "0.4.6"
   }
 })()
 
@@ -111,15 +111,14 @@ export const CREDITS_TTL_MS = 10 * 60 * 1000
 // 的结构。导出供测试对齐。
 export const LOG_MAX_LINES = 2000
 
-// 排程小时窗口只认这六条腿（契约 §7/§8/§10.3/§11.1）：到点自动跑的都是无任务码
-// 的腿；growth 刻意不在排程里（engine/schedule.SCHEDULE_WINDOWS 同口径），只能手动
-// 发起（看板「立即运行」/ POST /api/run / 工具，可配合 codes 勾选）。
-// 手动运行不受此限制——LEGS 仍含 growth，settings.legs 默认也仍含 growth。
-const SCHEDULE_HOURS_LEGS = ["mp", "campaign", "buddy", "streak", "travel", "night"]
+// 排程小时窗口支持全部 7 条可运行腿（契约 §7/§8/§10.3/§11.1）：
+// 默认全部留空（[] = 不自动跑），由用户在看板显式填上北京时间小时后才到点触发。
+const SCHEDULE_HOURS_LEGS = ["growth", "mp", "campaign", "buddy", "streak", "travel", "night"]
 
 const DEFAULT_SETTINGS = {
   scheduler: false, // 小时窗口排程总开关：默认停用，须由用户在看板里显式点一次「启用排程」才生效
   claim: true, // 完成后自动领奖
+  travelRelay: false, // 猫猫旅行自动接力（到达后随机延迟 60–300s 自动领奖并续派，默认关闭）
   // 手动运行未指定 legs 时的默认腿（0.3.3 起新增 streak：连登管家是纯收益且
   // 幂等，默认做；已在 settings.json 里存过 legs 的实例不受影响）。
   legs: ["growth", "streak", "travel"],
@@ -133,17 +132,16 @@ const DEFAULT_SETTINGS = {
   // 现由 accountGapMs 决定，settings.gapMs 只喂上游调用间距。
   gapMs: 1500,
   jitterMs: [2000, 5000], // 排程运行的账号间抖动（交给 runner，见契约 §0.4）
-  // 北京小时窗口 UTC+8（只有 mp|campaign|buddy|streak|travel|night 可配窗口，
-  // growth 无窗口；与容器时区无关）。**默认全部空 = 默认不排任何腿，留空即不
-  // 排**：到点自动跑意味着自动消耗成长能量/自动接取任务，不给明确授权（显式配
+  // 北京小时窗口 UTC+8（与容器时区无关）。**默认全部空 = 默认不排任何腿，留空即不
+  // 排**：到点自动跑意味着自动消耗成长能量/自动接取上报任务，不给明确授权（显式配
   // 小时）就绝不自动做；用户在看板/设置里为某条腿配了小时窗口，那条腿才会自动
-  // 跑（campaign 的判据与领奖同理，CONTRACT §11.1：默认 []）。
-  hours: { mp: [], campaign: [], buddy: [], streak: [], travel: [], night: [] },
+  // 跑（campaign / growth 同理：默认 []）。
+  hours: { growth: [], mp: [], campaign: [], buddy: [], streak: [], travel: [], night: [] },
   host: { chat: "", bill: "", web: "" }, // 留空 = 用 engine/upstream 的默认
 }
 
-// normalizeScheduleHours(raw) -> {mp:number[], campaign:number[], buddy:number[], streak:number[], travel:number[], night:number[]}
-//（导出供测试）键限制为 mp|campaign|buddy|streak|travel|night（growth/未知键丢弃），每条
+// normalizeScheduleHours(raw) -> {growth:number[], mp:number[], campaign:number[], buddy:number[], streak:number[], travel:number[], night:number[]}
+//（导出供测试）键限制为 growth|mp|campaign|buddy|streak|travel|night（未知键丢弃），每条
 // 腿只留 0–23 的整数并去重升序。输入不是对象时返回空腿表（调用方先与
 // DEFAULT_SETTINGS.hours 合并，缺键由此兜底；用户显式写空的腿保持空，不会被
 // 默认值复活——默认值本身也全是空）。
@@ -753,10 +751,10 @@ export async function startDaemon(opts = {}) {
   // 只有 POST /api/settings（校验 boolean）或看板开关能显式打开。
   settings.scheduler = settings.scheduler === true
   settings.claim = settings.claim === true
-  // 排程小时窗口只认 mp|buddy|travel|night（本版起 growth 不再由排程触发）：旧
-  // settings.json 里的 hours.growth 在这里丢弃，未知键一律不收，缺的键补默认
-  //（默认值全空 = 默认不排；用户 settings.json 里显式写空的腿保持空，不会被
-  // 默认值复活）。growth 仍可手动跑：settings.legs / POST /api/run 的 legs 不受影响。
+  settings.travelRelay = settings.travelRelay === true
+  // 排程小时窗口支持 growth|mp|campaign|buddy|streak|travel|night：未知键一律不收，
+  // 缺的键补默认（默认值全空 = 默认不排；用户 settings.json 里显式写空的腿保持空，
+  // 不会被默认值复活）。
   settings.hours = normalizeScheduleHours({ ...DEFAULT_SETTINGS.hours, ...(settings.hours ?? {}) })
   settings.host = { ...DEFAULT_SETTINGS.host, ...(settings.host ?? {}) }
 
@@ -812,6 +810,10 @@ export async function startDaemon(opts = {}) {
   // 防御/即时锁（主依据是上游清单的 locked/unlock_at），绝不阻断启动。
   const mpLocksFile = join(stateDir, "mp-locks.json")
   const mpLocks = normalizeMPLockState(readJson(mpLocksFile, null))
+  // 猫猫旅行自动接力台账（Issue #14）：uid -> { dayKey, arriveAtMs, relayAtMs, dailyLimitReached }。
+  const travelRelayFile = join(stateDir, "travel-relay.json")
+  let travelRelayMap = readJson(travelRelayFile, {})
+  if (!travelRelayMap || typeof travelRelayMap !== "object" || Array.isArray(travelRelayMap)) travelRelayMap = {}
 
   function readSettings() {
     return JSON.parse(JSON.stringify(settings))
@@ -829,6 +831,73 @@ export async function startDaemon(opts = {}) {
   const saveUsage = () => writeJson(usageFile, usageCache)
   const saveFrozen = () => writeJson(frozenFile, frozenState)
   const saveMPLocks = () => writeJson(mpLocksFile, mpLocks)
+  const saveTravelRelay = () => writeJson(travelRelayFile, travelRelayMap)
+
+  function pickTravelRelayJitterMs() {
+    if (Number.isFinite(opts.travelRelayJitterMs) && opts.travelRelayJitterMs >= 0) {
+      return Math.floor(opts.travelRelayJitterMs)
+    }
+    const r = typeof opts.rand === "function" ? Number(opts.rand()) : Math.random()
+    const frac = Number.isFinite(r) ? Math.max(0, Math.min(1, r)) : Math.random()
+    return 60_000 + Math.floor(frac * 240_000)
+  }
+
+  function pruneTravelRelay(today = beijingDateKey(now())) {
+    for (const [uid, rec] of Object.entries(travelRelayMap)) {
+      if (!rec || typeof rec !== "object" || rec.dayKey !== today) {
+        delete travelRelayMap[uid]
+      }
+    }
+  }
+
+  function recordTravelStatus(uid, info) {
+    if (!uid || !info) return
+    const curNow = now()
+    const today = beijingDateKey(curNow)
+    pruneTravelRelay(today)
+    if (info.dailyLimitReached) {
+      travelRelayMap[uid] = { dayKey: today, arriveAtMs: 0, relayAtMs: 0, dailyLimitReached: true }
+      saveTravelRelay()
+      return
+    }
+    if (info.arriveAt && Number(info.arriveAt) > 0) {
+      const arriveMs = Number(info.arriveAt) > 1e12 ? Number(info.arriveAt) : Number(info.arriveAt) * 1000
+      const serverNowMs =
+        info.serverNow && Number(info.serverNow) > 0
+          ? Number(info.serverNow) > 1e12
+            ? Number(info.serverNow)
+            : Number(info.serverNow) * 1000
+          : 0
+      const targetArriveMs = serverNowMs > 0 ? curNow + Math.max(0, arriveMs - serverNowMs) : arriveMs
+      const jitterMs = pickTravelRelayJitterMs()
+      travelRelayMap[uid] = {
+        dayKey: today,
+        arriveAtMs: Math.round(targetArriveMs),
+        relayAtMs: Math.round(targetArriveMs + jitterMs),
+        dailyLimitReached: false,
+      }
+      saveTravelRelay()
+      return
+    }
+    if (travelRelayMap[uid]) {
+      travelRelayMap[uid] = { ...travelRelayMap[uid], dayKey: today, relayAtMs: 0 }
+      saveTravelRelay()
+    }
+  }
+
+  function travelRelayPendingList(nowMs = now()) {
+    const today = beijingDateKey(nowMs)
+    const accts = eligibleNow()
+    const nameMap = new Map(accts.map((a) => [a.uid, a.nickname || a.uid]))
+    const out = []
+    for (const [uid, rec] of Object.entries(travelRelayMap)) {
+      if (!nameMap.has(uid) || !rec || rec.dayKey !== today || rec.dailyLimitReached) continue
+      if (!(rec.relayAtMs > 0)) continue
+      out.push({ uid, nickname: nameMap.get(uid), arriveAtMs: rec.arriveAtMs || 0, relayAtMs: rec.relayAtMs })
+    }
+    out.sort((a, b) => a.relayAtMs - b.relayAtMs)
+    return out
+  }
 
   // 已结束/未开始的活动记忆表（uid -> Map<activityCode, reason>）：
   // 活动任务列表接口（GET /portal/activity/tasks）有时在活动结束后仍返回 200 任务列表，
@@ -1073,6 +1142,10 @@ export async function startDaemon(opts = {}) {
     mpLockedCodes: (uid) => Object.keys(lockedMapFor(uid)),
     onCampaignEnded: (uid, code, reason) => markCampaignEnded(uid, code, reason),
     onCampaignActive: (uid, code) => clearCampaignEnded(uid, code),
+    onTravelStatus: (uid, info) => recordTravelStatus(uid, info),
+    get travelRelay() {
+      return !!settings.travelRelay
+    },
     // 铁律 4：全局节流器（上面创建的唯一实例）—— job 腿与 token 刷新的每一次
     // 上游调用都经它排队对齐，与快照刷新/手动操作共用同一份「上次放行时刻」。
     ...(upstreamSpacer ? { spacer: upstreamSpacer } : {}),
@@ -1800,38 +1873,73 @@ export async function startDaemon(opts = {}) {
         .filter(([, hs]) => (Array.isArray(hs) ? hs : []).includes(h))
         .map(([leg]) => leg)
         .filter((leg) => LEGS.includes(leg))
-      if (!legs.length) return null
-      // 同日去重键的日期段 = 北京日期（UTC 16:00 整翻北京日）。旧 lastFired.json
-      // 里的键是宿主时区口径（UTC 容器 = UTC 日期），不做迁移：键形不同互不命中，
-      // 最坏只多触发一个窗口，绝不为此清空用户的 fired 文件。
-      const fireKey = `${legs.join("+")}@${h}@${beijingDateKey(nowMs)}`
-      if (fired[fireKey]) return null
-      const eligible = eligibleNow()
-      if (!eligible.length) {
-        // 没账号就不算「触发过」，但也不必 30s 一试：标记掉，明天的窗口再说
-        fired[fireKey] = nowIso()
-        pruneFired(nowMs) // P3-2：写键时顺带剔除早于北京今日的陈旧条目
-        saveFired()
-        log(`[scheduler] 窗口 ${fireKey} 到点但没有可参与任务的账号，跳过`)
-        broadcast({ kind: "scheduler", event: "skip", legs, hour: h, reason: "无可参与账号" })
-        return null
+      if (legs.length) {
+        // 同日去重键的日期段 = 北京日期（UTC 16:00 整翻北京日）。
+        const fireKey = `${legs.join("+")}@${h}@${beijingDateKey(nowMs)}`
+        if (!fired[fireKey]) {
+          const eligible = eligibleNow()
+          if (!eligible.length) {
+            fired[fireKey] = nowIso()
+            pruneFired(nowMs)
+            saveFired()
+            log(`[scheduler] 窗口 ${fireKey} 到点但没有可参与任务的账号，跳过`)
+            broadcast({ kind: "scheduler", event: "skip", legs, hour: h, reason: "无可参与账号" })
+            return null
+          }
+          const job = startJob({
+            uids: eligible.map((a) => a.uid),
+            legs,
+            claim: settings.claim,
+            trigger: "schedule",
+            jitterMs: settings.jitterMs,
+            travelRelay: !!settings.travelRelay,
+          })
+          fired[fireKey] = nowIso()
+          fired.lastCycle = fired[fireKey]
+          lastCycle = fired[fireKey]
+          pruneFired(nowMs)
+          saveFired()
+          broadcast({ kind: "scheduler", event: "fire", legs, hour: h, jobId: job?.id ?? null })
+          log(`[scheduler] 窗口触发：${legs.map((l) => LEG_NAMES[l] ?? l).join(" + ")}，job ${job?.id ?? "?"}`)
+          return job
+        }
       }
-      // 先启动，成功才标记「已触发」；引擎瞬时不可用时窗口内还会重试
-      const job = startJob({
-        uids: eligible.map((a) => a.uid),
-        legs,
-        claim: settings.claim,
-        trigger: "schedule",
-        jitterMs: settings.jitterMs,
-      })
-      fired[fireKey] = nowIso()
-      fired.lastCycle = fired[fireKey]
-      lastCycle = fired[fireKey]
-      pruneFired(nowMs) // P3-2：写键时顺带剔除早于北京今日的陈旧条目
-      saveFired()
-      broadcast({ kind: "scheduler", event: "fire", legs, hour: h, jobId: job?.id ?? null })
-      log(`[scheduler] 窗口触发：${legs.map((l) => LEG_NAMES[l] ?? l).join(" + ")}，job ${job?.id ?? "?"}`)
-      return job
+
+      // 猫猫旅行自动接力（Issue #14）：仅当总排程与 travelRelay 同时开启时，
+      // 按各账号到达时间 + 随机风控抖动到点触发，每日名额用完自动停止，次日重置。
+      if (settings.travelRelay) {
+        const today = beijingDateKey(nowMs)
+        pruneTravelRelay(today)
+        const eligible = eligibleNow()
+        const dueUids = eligible
+          .map((a) => a.uid)
+          .filter((uid) => {
+            const rec = travelRelayMap[uid]
+            return rec && rec.dayKey === today && !rec.dailyLimitReached && rec.relayAtMs > 0 && nowMs >= rec.relayAtMs
+          })
+        if (dueUids.length) {
+          for (const uid of dueUids) {
+            // 先占一个防重入保护窗，job 结束后 onTravelStatus 会覆盖成下一次 arriveAt+jitter 或 dailyLimitReached
+            travelRelayMap[uid] = { ...travelRelayMap[uid], relayAtMs: nowMs + 120_000 }
+          }
+          saveTravelRelay()
+          const job = startJob({
+            uids: dueUids,
+            legs: ["travel"],
+            claim: true,
+            trigger: "schedule",
+            jitterMs: settings.jitterMs,
+            travelRelay: true,
+          })
+          fired.lastCycle = nowIso()
+          lastCycle = fired.lastCycle
+          saveFired()
+          broadcast({ kind: "scheduler", event: "relay", legs: ["travel"], uids: dueUids, jobId: job?.id ?? null })
+          log(`[scheduler] 猫猫旅行自动接力触发（${dueUids.length} 个账号），job ${job?.id ?? "?"}`)
+          return job
+        }
+      }
+      return null
     } catch (e) {
       log("[scheduler] " + shortErr(e))
       return null
@@ -1912,6 +2020,7 @@ export async function startDaemon(opts = {}) {
       // 任务级勾选（CONTRACT §3）：body.codes 的两种形状在这里归一成
       // {uid: string[]} | null；growth 腿在 runner 里据此只处理选中任务。
       taskCodes: normalizeRunCodes(spec.codes, uids),
+      travelRelay: spec.travelRelay !== undefined ? !!spec.travelRelay : !!settings.travelRelay,
     })
     if (job?.id) pendingJobId = job.id
     return job
@@ -2817,11 +2926,16 @@ export async function startDaemon(opts = {}) {
         enabled: !!settings.scheduler,
         nextRuns: schedulerNextRuns(),
         lastCycle,
+        travelRelay: {
+          enabled: !!settings.travelRelay,
+          pending: travelRelayPendingList(),
+        },
       },
       job: safeJob(cur),
       stats: computeStats(),
       settings: {
         claim: settings.claim,
+        travelRelay: !!settings.travelRelay,
         legs: settings.legs,
         gapMs: settings.gapMs,
         hours: settings.hours,
@@ -3381,6 +3495,7 @@ export async function startDaemon(opts = {}) {
       }
       if (typeof body.scheduler === "boolean") settings.scheduler = body.scheduler
       if (typeof body.claim === "boolean") settings.claim = body.claim
+      if (typeof body.travelRelay === "boolean") settings.travelRelay = body.travelRelay
       if (Array.isArray(body.legs)) settings.legs = body.legs.filter((l) => LEGS.includes(l))
       // gapMs 写入下限 = 红线下限（MIN_UPSTREAM_GAP_MS=1000，旧下限 500 已封死）：
       // 实际生效值经 upstreamGapMs() 永远 ≥1000ms，若旋钮还收 500，看板就在
@@ -3392,10 +3507,9 @@ export async function startDaemon(opts = {}) {
         const [a, b] = body.jitterMs.map(Number)
         if (Number.isFinite(a) && Number.isFinite(b)) settings.jitterMs = [Math.max(0, a), Math.max(a, b)]
       }
-      // 排程小时窗口只收 SCHEDULE_HOURS_LEGS（mp|campaign|buddy|streak|travel|
-      // night；growth 不再由排程触发，写进来也丢弃）。非数组值沿用旧行为「忽略
-      // 该键」；数组值统一走 normalizeScheduleHours 的同款校验：0–23 整数、去重
-      // 升序；显式写空的腿保持空（默认值也全空，留空即不排）。
+      // 排程小时窗口收 SCHEDULE_HOURS_LEGS（growth|mp|campaign|buddy|streak|travel|night）。
+      // 非数组值沿用旧行为「忽略该键」；数组值统一走 normalizeScheduleHours 的同款校验：
+      // 0–23 整数、去重升序；显式写空的腿保持空（默认值也全空，留空即不排）。
       if (body.hours && typeof body.hours === "object" && !Array.isArray(body.hours)) {
         const merged = { ...settings.hours }
         for (const leg of SCHEDULE_HOURS_LEGS) {
@@ -3412,6 +3526,7 @@ export async function startDaemon(opts = {}) {
       json(res, 200, {
         scheduler: settings.scheduler,
         claim: settings.claim,
+        travelRelay: settings.travelRelay,
         legs: settings.legs,
         gapMs: settings.gapMs,
         hours: settings.hours,

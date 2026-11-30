@@ -34,7 +34,7 @@ export async function runBuddyOpen(acct, opts = {}) {
     return { ok: false, opened: 0, logs: ["国际版不适用国内成长任务中心"] };
   }
   if (acct?.enterpriseId) {
-    return { ok: true, opened: 0, logs: ["企业版账号无成长体系，跳过"] };
+    return { ok: true, skipped: true, opened: 0, logs: ["企业版账号无成长体系，跳过"] };
   }
 
   // 0. 旅行状态门（A4）：开盒会覆盖在途旅行记录，只有 idle 才往下走。
@@ -54,21 +54,21 @@ export async function runBuddyOpen(acct, opts = {}) {
   if (!ts.ok) {
     // 状态查询失败 → 保守跳过（不花能量、不冒覆盖旅行的险），ok:true 如实说明
     logs.push(`Buddy 盲盒: 旅行状态查询失败（${ts.msg || `HTTP ${ts.status ?? 0}`}），为免覆盖在途旅行，保守跳过开盒`);
-    return { ok: true, opened: 0, logs };
+    return { ok: true, skipped: true, opened: 0, logs };
   }
   const tstate = String(ts.data?.state ?? "");
   if (tstate === "traveling") {
     logs.push("Buddy 盲盒: 猫猫在外旅行，开盒会覆盖旅行记录，本轮跳过");
-    return { ok: true, opened: 0, logs };
+    return { ok: true, skipped: true, opened: 0, logs };
   }
   if (tstate === "arrived") {
     logs.push("Buddy 盲盒: 旅行归来有奖励待领，先由旅行腿领取，本轮跳过开盒");
-    return { ok: true, opened: 0, logs };
+    return { ok: true, skipped: true, opened: 0, logs };
   }
   if (tstate !== "idle") {
     // 未知状态值（上游新增/字段缺失）：同样保守跳过 —— 跳过永远比冒险开盒优先
     logs.push(`Buddy 盲盒: 旅行状态未知（state=${tstate || "缺失"}），保守跳过开盒`);
-    return { ok: true, opened: 0, logs };
+    return { ok: true, skipped: true, opened: 0, logs };
   }
   // idle：放行。daily_limit_reached 是**旅行自己的**每日名额，与开盒无关，不据此跳过。
 
@@ -90,8 +90,8 @@ export async function runBuddyOpen(acct, opts = {}) {
   const affordable = Number(res.data?.affordable ?? 0) || 0;
   const maxOpen = Number(res.data?.max_open_count ?? 1) || 1;
   if (affordable <= 0) {
-    // 能量不够是常态而非故障：ok:true，一步都不多发
-    return { ok: true, opened: 0, logs: ["成长能量不足以开启 Buddy 盲盒"] };
+    // 能量不够是常态而非故障：ok:true + skipped:true，一步都不多发
+    return { ok: true, skipped: true, opened: 0, logs: ["成长能量不足以开启 Buddy 盲盒"] };
   }
   const count = Math.min(affordable, Math.max(1, maxOpen));
 

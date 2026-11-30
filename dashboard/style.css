@@ -499,6 +499,79 @@ a:hover { text-decoration: underline; }
   color: var(--ink-2);
 }
 
+.job-empty-game {
+  justify-content: space-between;
+  gap: 16px;
+  padding: 20px 22px 18px;
+}
+
+.job-empty-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.job-empty-sub {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ink-3);
+}
+
+.cat-runner {
+  width: 100%;
+  max-width: 100%;
+  margin: auto 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cat-runner-stage {
+  position: relative;
+  width: 100%;
+  border-radius: 10px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+  overflow: hidden;
+  cursor: pointer;
+  user-select: none;
+  touch-action: manipulation;
+}
+
+.cat-runner-stage:focus,
+.cat-runner-stage:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+.cat-runner-canvas {
+  display: block;
+  width: 100%;
+  height: 200px;
+  image-rendering: pixelated;
+}
+
+.cat-runner-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cat-runner-hint {
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+.cat-runner-mute {
+  margin-left: auto;
+}
+
 /* ---- 按钮 / 表单 ------------------------------------------------------------ */
 
 .btn, .ghost-btn, .icon-btn, .mini-btn, .tab {
@@ -2445,6 +2518,7 @@ details[open] > .heat-summary::before { transform: rotate(45deg); margin-top: 0;
   }
   .credits-tbl td::before { content: none; }
   .credits-tbl th.num, .credits-tbl td.num { text-align: right; }
+  .cat-runner-canvas { height: 185px; }
 }
 
 @media (max-width: 600px) {

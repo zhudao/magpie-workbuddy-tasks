@@ -122,7 +122,7 @@ export async function fetchMPTasks(acct, opts = {}) {
   const rawTasks = res.data?.tasks ?? [];
   const tasks = [];
   for (const t of rawTasks) {
-    const code = t.task_code || "";
+    const code = t.task_code || t.code || "";
     const spec = code && Object.hasOwn(MP_TASK_SPECS, code) ? MP_TASK_SPECS[code] : {};
     const prog = t.progress ?? {};
     tasks.push({
@@ -338,14 +338,19 @@ export async function runMiniProgramTasks(acct, opts = {}) {
   const logs = [];
   const claim = opts.claim !== false;
 
-  if (acct?.provider !== "workbuddy" || acct?.enterpriseId) {
-    return { ok: true, logs, earnedCredit: 0, lit: 0, claimed: 0 };
+  if (acct?.enterpriseId) {
+    logs.push("企业版账号无成长体系，跳过");
+    return { ok: true, skipped: true, logs, earnedCredit: 0, lit: 0, claimed: 0 };
+  }
+  if (acct?.provider !== "workbuddy") {
+    return { ok: false, logs: ["国际版不适用国内成长任务中心"], earnedCredit: 0, lit: 0, claimed: 0 };
   }
 
   // 勾选交集预判：选中集合里没有任何 MP code → 小程序侧无事可做（不发上游）。
   const selected = mpSelectedSet(opts.codes);
   if (selected && ![...selected].some(isMPCode)) {
-    return { ok: true, logs, earnedCredit: 0, lit: 0, claimed: 0 };
+    logs.push("📱 选中的任务中不包含小程序专属任务，本轮跳过");
+    return { ok: true, skipped: true, logs, earnedCredit: 0, lit: 0, claimed: 0 };
   }
 
   // 次日锁清单归一：空集合 = 无锁（null，省一次 has 判断）
@@ -353,13 +358,15 @@ export async function runMiniProgramTasks(acct, opts = {}) {
 
   let mpTasks = await fetchMPTasks(acct, opts);
   if (!mpTasks.length) {
-    return { ok: true, logs, earnedCredit: 0, lit: 0, claimed: 0 };
+    logs.push("📱 小程序任务清单为空，本轮跳过");
+    return { ok: true, skipped: true, logs, earnedCredit: 0, lit: 0, claimed: 0 };
   }
 
   const inScope = (code) => isMPCode(code) && (!selected || selected.has(code));
   let supported = mpTasks.filter((t) => inScope(t.code));
   if (!supported.length) {
-    return { ok: true, logs, earnedCredit: 0, lit: 0, claimed: 0 };
+    logs.push(`📱 小程序清单当前无支持的小程序任务（共 ${mpTasks.length} 项），本轮跳过`);
+    return { ok: true, skipped: true, logs, earnedCredit: 0, lit: 0, claimed: 0 };
   }
 
   logs.push(`📱 发现 ${supported.length} 个小程序成长任务，开始执行自动化...`);
@@ -387,6 +394,8 @@ export async function runMiniProgramTasks(acct, opts = {}) {
   let totalEarned = 0;
   let lit = 0;
   let claimed = 0;
+  let acted = false;
+  if (unaccepted.length) acted = true;
   const now = Math.floor(ctx.now());
   // 领奖成功的统一出口：计数 + onClaimed 回调（daemon 记领奖日期并给链上下一环
   // 记锁）；回调是旁路信息收集，异常只吞掉，绝不影响主流程。
@@ -449,6 +458,7 @@ export async function runMiniProgramTasks(acct, opts = {}) {
     if (!events.length) continue; // 无事件构造方式（未来未收录的 MP-only code）→ 跳过
 
     logs.push(`正在点亮小程序任务 [${name}] (需上报 ${need} 次)...`);
+    acted = true;
     await reportMPEvents(acct, events, opts);
     await ctx.breathe(REPORT_SETTLE_MS); // 上报后等上游落账（hub: time.sleep(1.5)）
     if (claim) {
@@ -469,7 +479,8 @@ export async function runMiniProgramTasks(acct, opts = {}) {
     await ctx.breathe();
   }
 
-  return { ok: true, logs, earnedCredit: totalEarned, lit, claimed };
+  const skipped = totalEarned === 0 && lit === 0 && claimed === 0 && !acted;
+  return { ok: true, ...(skipped ? { skipped: true } : {}), logs, earnedCredit: totalEarned, lit, claimed };
 }
 
 // ---- 内部小工具 ----------------------------------------------------------------

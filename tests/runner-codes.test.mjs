@@ -235,7 +235,13 @@ test("runner：只勾 MP 专属码时 —— mp 腿跑、growth 腿跳过（MP �
   const mpStep = done.steps.find((s) => s.leg === "mp");
   const growthStep = done.steps.find((s) => s.leg === "growth");
   assert.equal(growthStep?.state, "skip", "job 含 mp 腿时，MP 码交给 mp 腿，growth 跳过");
-  assert.notEqual(mpStep?.state, "skip", "mp 腿应当拿到这条 MP 码（因下游清单无此任务，结果可能是 ok/完成）");
+  assert.match(String(growthStep?.detail ?? ""), /不属于这条腿/);
+  assert.ok(mpStep && !String(mpStep.detail ?? "").includes("不属于这条腿"), "mp 腿应当实际接管这条 MP 码");
+  assert.equal(mpStep.state, "skip", "下游清单没有该 MP 任务时诚实标 skip，不再虚报完成");
+  assert.ok(
+    backend.calls.some((c) => c.path === "/v2/activity/growth/tasks" && c.headers["X-Client-Platform"] === "miniprogram"),
+    "mp 腿实际发出了小程序清单查询",
+  );
 });
 
 test("runner：job 不含 mp 腿时，MP 码仍交给 growth 腿（2b 分支在同腿内处理小程序任务）", async () => {
@@ -250,5 +256,9 @@ test("runner：job 不含 mp 腿时，MP 码仍交给 growth 腿（2b 分支在�
   const job = runner.start({ legs: ["growth"], taskCodes: { "uid-A": ["Sequential_Tasks_1"] } });
   const done = await runner.wait(job.id);
   const growthStep = done.steps.find((s) => s.leg === "growth");
-  assert.ok(growthStep && growthStep.state !== "skip", "没有 mp 腿时 MP 码归 growth（其 2b 分支负责）");
+  assert.ok(growthStep && !String(growthStep.detail ?? "").includes("不属于这条腿"), "没有 mp 腿时 MP 码归 growth（其 2b 分支负责）");
+  assert.ok(
+    backend.calls.some((c) => c.path === "/v2/activity/growth/tasks" && c.headers["X-Client-Platform"] === "miniprogram"),
+    "growth 2b 分支实际发出了小程序清单查询",
+  );
 });

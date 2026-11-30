@@ -78,7 +78,7 @@ export async function fetchTasks(acct, opts = {}) {
   const rawTasks = res.data?.tasks ?? [];
   const tasks = [];
   for (const t of rawTasks) {
-    const code = t.task_code || "";
+    const code = t.task_code || t.code || "";
     // Object.hasOwn：上游若回 "constructor" 这类键名，不许吃到原型链上的东西
     const spec = code && Object.hasOwn(TASK_SPECS, code) ? TASK_SPECS[code] : {};
     const prog = t.progress ?? {};
@@ -953,7 +953,10 @@ export async function progressTask(acct, t, logs, opts = {}) {
   if (rk.source === "none") {
     const fb = await claimOnly("未收录");
     if (fb) return fb;
-    logs.push(`⏭ 任务 [${name}] ${rk.reason || "未收录任务"}: 引擎没有该任务的事件构造方式, 跳过接取/上报/领奖`);
+    logs.push(
+      `⏭ 任务 [${name}]${code ? ` (${code})` : ""} ${rk.reason || "未收录任务"}` +
+      ` [type=${t.taskType || "?"}, reward=${t.rewardCredit || 0}]: 引擎没有该任务的事件构造方式, 跳过接取/上报/领奖`,
+    );
     return { credit: 0, energy: 0, lit: 0, claimed: 0 };
   }
 
@@ -1161,7 +1164,7 @@ export async function runGrowthTasks(acct, opts = {}) {
     return { ok: false, msg: "国际版不适用国内成长任务中心", logs: [], earnedCredit: 0 };
   }
   if (acct.enterpriseId) {
-    return { ok: true, msg: "企业版账号无成长体系，跳过", logs: [], earnedCredit: 0 };
+    return { ok: true, skipped: true, msg: "企业版账号无成长体系，跳过", logs: [], earnedCredit: 0 };
   }
 
   emit(`开始为账号 ${acct.nickname || acct.uid.slice(0, 8)} 运行成长任务自动化...`);
@@ -1220,6 +1223,7 @@ export async function runGrowthTasks(acct, opts = {}) {
   const needsAccept = (x) =>
     x.acceptStatus === "not_accepted" && !x.unforgeable && x.taskType !== "auto" && x.locked !== true;
 
+  let acceptedAny = false;
   const unaccepted = tasks.filter(needsAccept).map((t) => t.code);
   if (unaccepted.length) {
     emit(`发现 ${unaccepted.length} 个待接取任务，正在批量接取...`);
@@ -1235,7 +1239,10 @@ export async function runGrowthTasks(acct, opts = {}) {
         (why ? ` (${why})` : ""),
       );
     }
-    if (acc.accepted.length) emit(`✓ 已接取 ${acc.accepted.length} 个任务`);
+    if (acc.accepted.length) {
+      acceptedAny = true;
+      emit(`✓ 已接取 ${acc.accepted.length} 个任务`);
+    }
     await ctx.breathe();
     // 复核一次：上游偶尔会瞬时拒绝整个批次，复查后仍处于未接取的再补一次，
     // 否则后面所有上报都作用在未接取的任务上 —— 进度全是 0。
@@ -1253,7 +1260,10 @@ export async function runGrowthTasks(acct, opts = {}) {
       if (retry.restricted) {
         return { ok: false, restricted: true, logs, earnedCredit: totals.credit, ...totals };
       }
-      if (retry.accepted.length) emit(`✓ 重试接取成功 ${retry.accepted.length} 个`);
+      if (retry.accepted.length) {
+        acceptedAny = true;
+        emit(`✓ 重试接取成功 ${retry.accepted.length} 个`);
+      }
       await ctx.breathe();
       refetched = await fetchTasks(acct, run);
       if (!refetched.length) {
@@ -1284,12 +1294,14 @@ export async function runGrowthTasks(acct, opts = {}) {
   //     任务处理完、猫猫旅行之前执行；日志与收益并入本腿。opts.mpTasks === false
   //     可整体关闭；opts.codes 勾选时只处理选中的 MP 交集（交集为空则一次上游
   //     都不发）。异常只记日志，绝不中断后面的旅行与结算。
+  let mpActed = false;
   if (opts.mpTasks !== false) {
     try {
       const mp = await runMiniProgramTasks(acct, run);
       totals.credit += mp.earnedCredit || 0;
       totals.lit += mp.lit || 0;
       totals.claimed += mp.claimed || 0;
+      if (mp && mp.ok && !mp.skipped) mpActed = true;
       for (const line of mp.logs ?? []) emit(line);
       if (mp.restricted) {
         return { ok: false, restricted: true, logs, earnedCredit: totals.credit, ...totals };
@@ -1303,12 +1315,14 @@ export async function runGrowthTasks(acct, opts = {}) {
   //     不发、日志也不出现「猫猫日常」）。runner 的批量编排里旅行只由 travel 腿
   //     负责（growth 腿显式传 travel:false），否则「只勾 growth」的批量会跑旅行、
   //     「growth+travel」的批量会跑两次；直接调用本函数（旧测试/嵌入）缺省仍检查。
+  let travelActed = false;
   if (opts.travel !== false) {
     const trRes = await runCatTravel(acct, run);
     if (trRes.msg) {
       emit(`猫猫日常: ${trRes.msg}`);
       if (trRes.credit) totals.credit += trRes.credit;
     }
+    if (trRes.action === "claim" || trRes.action === "depart") travelActed = true;
     if (trRes.restricted) {
       return { ok: false, restricted: true, logs, earnedCredit: totals.credit, ...totals };
     }
@@ -1319,10 +1333,14 @@ export async function runGrowthTasks(acct, opts = {}) {
   const acted = totals.lit + totals.claimed;
   if (totals.credit > 0 || acted > 0) {
     emit(`🎉 本轮结束：新增到账 +${totals.credit} 积分（点亮 ${totals.lit}、领取 ${totals.claimed}；当前能量 ${energy}）`);
-  } else {
-    emit(`本轮结束：没有新的收益（+0 积分；选中的任务可能已领奖、未接取或当前不可做；当前能量 ${energy}）`);
+    return { ok: true, logs, earnedCredit: totals.credit, ...totals };
   }
-  return { ok: true, logs, earnedCredit: totals.credit, ...totals };
+  if (acceptedAny || mpActed || travelActed) {
+    emit(`本轮结束：已推进前置动作，暂未到账新积分（+0 积分；当前能量 ${energy}）`);
+    return { ok: true, logs, earnedCredit: totals.credit, ...totals };
+  }
+  emit(`本轮结束：没有新的收益（+0 积分；选中的任务可能已领奖、未接取或当前不可做；当前能量 ${energy}）`);
+  return { ok: true, skipped: true, logs, earnedCredit: totals.credit, ...totals };
 }
 
 // ---- 内部小工具 ----------------------------------------------------------------

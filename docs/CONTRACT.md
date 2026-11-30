@@ -999,19 +999,16 @@ workbuddy_tasks_claim(uid, code)          -> 单个领奖
   **一律按北京时间（UTC+8）解释，与容器时区无关**——测试必须用显式 UTC 时间戳证明
   `beijingHour(Date.UTC(...,1,0))===9`、UTC 01:00 命中 travel 而绝不能是 night、
   UTC 17:00（北京次日 01:00）命中 night、`beijingDateKey` 在 UTC 16:00 翻北京日、
-  `dueWindows` 跨北京日边界不重不漏；**growth 不在任何排程窗口**——排程只触发
-  mp/buddy/travel/night，growth 只能手动跑；**默认 hours 全空 = 默认不排任何腿**
-  （0.3.2：`DEFAULT_SETTINGS.hours={mp:[],buddy:[],travel:[],night:[]}`，留空即
-  不排；用户显式写空的腿保持空、不会被默认值复活，升级用户已配置的 travel/
-  night 窗口照常生效）；daemon 回归用假时钟驱动 `checkScheduler`：
+  `dueWindows` 跨北京日边界不重不漏；**全部 7 条腿（含 `growth`）均支持排程窗口，且默认全部为 `[]`（留空即不排）**
+  （`DEFAULT_SETTINGS.hours={growth:[],mp:[],campaign:[],buddy:[],streak:[],travel:[],night:[]}`，
+  用户显式写空的腿保持空、不会被默认值复活，升级用户已配置的窗口照常生效）；daemon 回归用假时钟驱动 `checkScheduler`：
   hours 全空 + scheduler=true 时任何北京整点都不触发、settings.json 只写
   `hours:{travel:[]}` 时北京 09:00 不触发、显式配 `travel:[9]` 后北京 09:00
   （UTC 01:00）启动 `legs:["travel"]`、
   显式配 night 后北京 01:00（UTC 17:00）启动 night、同一北京日同窗口只触发一次、
-  跨北京日（UTC 16:00 边界）重新允许；daemon 读旧 settings.json 时
-  丢弃 `hours.growth`、`/api/state` 的 hours/nextRuns 无 growth、tick 不触发 growth job、
-  手动 `legs:["growth"]` 照常启动；buddy/mp 显式配小时后 nextRuns 含对应腿、tick 触发
-  对应 job；
+  跨北京日（UTC 16:00 边界）重新允许；`growth`/`buddy`/`mp`/`streak`/`campaign` 显式配小时后 nextRuns 含对应腿、tick 触发对应 job、默认留空时不触发；手动 `legs:["growth"]` 照常启动；
+  空跑/未下发/无能量/非窗口跳过时腿返回 `skipped:true`，runner 落 `step.state="skip"`（不再虚报为 `ok`/完成）；
+  `settings.travelRelay` 默认 `false`（关闭），开启后 `arrived` 领奖若未达 `daily_limit_reached` 会同轮续派，且 `checkScheduler` 在 `scheduler && travelRelay` 开启时按服务端 `arrive_at` + 随机 `60–300s` 风控抖动到点接力触发 `travel` 腿直至今日上限；
 - 去重：`expert_5` 五个事件用 5 个不同 id；
 - 资料库（Library_read）：reportLibraryEvent 的事件字段/头逐字断言（web 域、
   Referer/UA/X-User-Id 覆盖、Authorization 保留）；callJSON 的 init.headers 合并

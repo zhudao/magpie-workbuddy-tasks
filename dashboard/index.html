@@ -6,7 +6,7 @@
   <meta name="robots" content="noindex">
   <!-- 静态文件版本：必须与 package.json 的 version 一致（后端测试比对四处：
        package.json / index.mjs 的 VERSION / page 页脚 / 这个 meta）。app.js 读它做版本一致性检查。 -->
-  <meta name="wb-version" content="0.4.4">
+  <meta name="wb-version" content="0.4.6">
   <title>WorkBuddy 任务 · 看板</title>
   <link rel="icon" href="logo-mark.png" type="image/png">
   <link rel="stylesheet" href="style.css">
@@ -287,6 +287,11 @@
 
           <div class="hours" role="group" aria-label="排程小时窗口">
             <div class="hour-row">
+              <span class="field-label">成长任务</span>
+              <input class="input input-mono" id="hoursGrowth" inputmode="numeric" placeholder="留空" aria-label="成长任务小时窗口">
+              <span class="hint">北京时间小时；留空 = 不排程；含任务接取与事件上报，按需配置</span>
+            </div>
+            <div class="hour-row">
               <span class="field-label">小程序链式任务</span>
               <input class="input input-mono" id="hoursMp" inputmode="numeric" placeholder="留空" aria-label="小程序链式任务小时窗口">
               <span class="hint">北京时间小时；留空 = 不排程；只跑 Sequential_Tasks 系列小程序任务</span>
@@ -326,12 +331,15 @@
 
           <details class="adv">
             <summary>
-              <span>运行默认</span>
+              <span>运行设置</span>
               <small>领奖模式 · 上游调用间隔 · 上游主机</small>
             </summary>
             <div class="adv-body">
               <div class="adv-row">
                 <label class="check"><input type="checkbox" id="defClaim"> 完成后自动领奖（手动运行的默认模式）</label>
+              </div>
+              <div class="adv-row">
+                <label class="check" title="开启上方排程后，到达后随机延迟 1–5 分钟自动领奖并续派至今日上限；「猫猫旅行」只填 1 个启动时间（如 9）即可次日循环"><input type="checkbox" id="travelRelay"> 猫猫旅行自动接力（需开排程，到达后随机延迟 1–5 分钟续派；只填 1 个启动时间即可）</label>
               </div>
               <div class="adv-row">
                 <span class="field-label">上游调用间隔</span>
@@ -340,9 +348,9 @@
                 <span class="hint">ms，1000–10000；风控红线，不可低于 1 秒</span>
               </div>
               <div class="adv-row">
-                <button type="button" class="ghost-btn" id="saveDefaultsBtn">保存默认</button>
+                <button type="button" class="ghost-btn" id="saveDefaultsBtn">保存设置</button>
               </div>
-              <p class="hint">任务腿 = 本次运行（在顶部勾选）；点「保存默认」把当前选择存为默认（工具 / 排程 / 未指定腿时使用）。</p>
+              <p class="hint">任务腿 = 本次运行（在顶部勾选）；点「保存设置」把当前勾选与设置存为默认（工具 / 排程 / 未指定腿时使用）。</p>
               <div>
                 <p class="section-label">上游主机（生效值，只读）</p>
                 <div class="hosts" id="hostsBox"></div>

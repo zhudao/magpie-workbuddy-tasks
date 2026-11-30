@@ -109,8 +109,11 @@
 // 页面文本（daemon 只给 uid/昵称/掩码；导入响应经后端 planView 剥掉 token；含凭据
 // 导出只落下载文件，页面只显示计数/时间/文件名）。
 
+import { createCatRunner } from "./cat-runner.js";
+
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+let catRunner = null;
 
 // 把属性值安全地拼进 CSS 选择器（P3-a）。上游 uid 可能含 `"` / `]` / `\` 等字符，
 // 直接写 `[data-x="${uid}"]` 会让 querySelector 抛 SyntaxError —— updateCampaignArea /
@@ -499,6 +502,7 @@ function applyTheme() {
     btn.title = `主题：${name}（点击切换）`;
     btn.setAttribute("aria-label", `切换主题，当前${name}`);
   }
+  catRunner?.refreshTheme();
 }
 function cycleTheme() {
   const order = ["auto", "light", "dark"];
@@ -4553,16 +4557,37 @@ function renderJob() {
     // 没有 job：重置日志增量状态（下次新 job 从零 append），并停掉秒级计时器
     state.log.jobId = "";
     state.log.shown = 0;
-    box.replaceChildren(
+    if (catRunner && catRunner.el && box.contains(catRunner.el)) {
+      syncElapsedTimer();
+      return;
+    }
+    if (catRunner) {
+      catRunner.destroy();
+      catRunner = null;
+    }
+    catRunner = createCatRunner();
+    const emptyBox = el(
+      "div",
+      { class: "empty job-empty job-empty-game" },
       el(
         "div",
-        { class: "empty job-empty" },
+        { class: "job-empty-head" },
         el("strong", { text: "当前没有任务在跑" }),
-        "勾选账号与任务腿后点「批量做任务」启动一轮：接取 → 点亮 → 领奖；排程到点也会自动运行。",
+        el("p", {
+          class: "job-empty-sub",
+          text: "勾选账号与任务腿后点「批量做任务」启动一轮，排程到点也会自动运行；空闲时陪小猫跑一局。",
+        }),
       ),
+      catRunner.el,
     );
+    box.replaceChildren(emptyBox);
     syncElapsedTimer(); // 没有 job：停掉秒级计时器
     return;
+  }
+
+  if (catRunner) {
+    catRunner.destroy();
+    catRunner = null;
   }
 
   const finished = job.state === "done" || job.state === "error";
@@ -4573,6 +4598,19 @@ function renderJob() {
         class: "ghost-btn ghost-danger",
         text: "停止当前任务",
         onclick: stopJob,
+      }),
+    );
+  } else if (!state.data?.job) {
+    actions.append(
+      el("button", {
+        type: "button",
+        class: "ghost-btn",
+        text: "返回空闲",
+        title: "收起本轮结果，回到空闲状态",
+        onclick: () => {
+          state.lastFinished = null;
+          renderJob();
+        },
       }),
     );
   }
@@ -5627,17 +5665,17 @@ function renderScheduler() {
   const settings = d.settings ?? {};
 
   setChecked($("#schedEnabled"), sch.enabled);
-  // 小时窗口只暴露四条腿：小程序链式任务 / 连登管家 / Buddy 盲盒 / 猫猫旅行
-  //（2026-11-13 用户要求：排程里去掉「活动任务」与「夜猫子」两行）。
-  // **活动任务与夜猫子仍在后端支持排程**（hours.campaign / hours.night），只是没有输入框：
-  // 保存时不显示的那两条腿按当前设置原样回传，绝不因为「界面上看不见」就被清成 []。
-  // settings.hours.growth 即使老后端还带也一律忽略。mp 默认 []（不排程）。
+  // 小时窗口默认暴露五条腿：成长任务 / 小程序链式任务 / 连登管家 / Buddy 盲盒 / 猫猫旅行
+  //（活动任务与夜猫子仍在后端支持排程 hours.campaign / hours.night，保存时不传这两键
+  // 以保留现值）。全部腿默认 []（留空 = 不排程）。
   const hours = settings.hours ?? {};
+  setVal($("#hoursGrowth"), (hours.growth ?? []).join(","));
   setVal($("#hoursMp"), (hours.mp ?? []).join(","));
   setVal($("#hoursStreak"), (hours.streak ?? []).join(","));
   setVal($("#hoursBuddy"), (hours.buddy ?? []).join(","));
   setVal($("#hoursTravel"), (hours.travel ?? []).join(","));
   setChecked($("#defClaim"), settings.claim);
+  setChecked($("#travelRelay"), !!settings.travelRelay);
   // gapMs = 上游调用间距（风控红线：任意两次上游调用 ≥1s）。回填与后端 upstreamGapMs()
   // 逐字同口径：max(MIN_UPSTREAM_GAP_MS, Number(gapMs) || MIN_UPSTREAM_GAP_MS) —— 两个兜底
   // 都是 MIN_UPSTREAM_GAP_MS(1000)，**不是** daemon 的 DEFAULT_SETTINGS.gapMs(1500)。
@@ -5654,20 +5692,28 @@ function renderScheduler() {
   if (!sch.enabled) {
     nr.append(el("p", { class: "muted", text: "排程已停用：打开上方开关后，到点会自动跑一轮。" }));
   } else {
-    // 防御性过滤：后端不再返回 growth，但老/脏数据里若带 [ "growth", h ] 也不展示
-    const runs = (Array.isArray(sch.nextRuns) ? sch.nextRuns : []).filter(
-      (r) => Array.isArray(r) && String(r[0]) !== "growth",
-    );
+    const runs = Array.isArray(sch.nextRuns) ? sch.nextRuns : [];
     const items = nextRunItems(runs);
-    if (!items.length) {
+    const relayPending = settings.travelRelay && Array.isArray(sch.travelRelay?.pending) ? sch.travelRelay.pending : [];
+    if (!items.length && !relayPending.length) {
       nr.append(el("p", { class: "muted", text: "没有配置任何小时窗口。" }));
     } else {
+      const p = (n) => String(n).padStart(2, "0");
       for (const it of items) {
-        const p = (n) => String(n).padStart(2, "0");
         nr.append(
           el("div", { class: "next-run" },
             el("time", { text: `${it.dayLabel} ${p(it.at.getHours())}:00` }),
             el("span", { text: it.legs }),
+          ),
+        );
+      }
+      for (const rel of relayPending) {
+        const d = new Date(Number(rel.relayAtMs) || 0);
+        if (!Number.isFinite(d.getTime())) continue;
+        nr.append(
+          el("div", { class: "next-run" },
+            el("time", { text: `约 ${p(d.getHours())}:${p(d.getMinutes())}` }),
+            el("span", { text: `猫猫旅行接力 · ${rel.nickname || rel.uid}` }),
           ),
         );
       }
@@ -5717,13 +5763,11 @@ function parseHoursInput(v) {
 }
 
 async function saveHours() {
-  // 排程界面只暴露四条腿：小程序链式任务 / 连登管家 / Buddy 盲盒 / 猫猫旅行（留空 = 不排程）。
-  // 成长任务不在排程里（手工运行仍可选它）；**活动任务与夜猫子没有输入框**（用户 2026-11-13 要求去掉），
-  // 但后端仍支持它们的小时窗口。这里**故意不传这两条腿**：daemon 的 /api/settings 对 hours 是
-  // **按键合并**（`{...settings.hours}` 只覆盖 body 里出现的腿），所以省略 = 保留现值。
-  // 绝不能「回传页面缓存的旧值」—— 页面缓存在别处改过设置后会过期，那样保存一次就会把
-  // 别处刚配好的窗口清掉（2026-11-13 实测踩到过：night=[5] 被清成 []）。
+  // 排程界面暴露：成长任务 / 小程序链式任务 / 连登管家 / Buddy 盲盒 / 猫猫旅行（留空 = 不排程）。
+  // **活动任务与夜猫子没有输入框**（后端仍支持它们的小时窗口），这里故意不传这两条腿：
+  // daemon 的 /api/settings 对 hours 按键合并，省略 = 保留现值。
   const hours = {
+    growth: parseHoursInput($("#hoursGrowth").value),
     mp: parseHoursInput($("#hoursMp").value),
     streak: parseHoursInput($("#hoursStreak").value),
     buddy: parseHoursInput($("#hoursBuddy").value),
@@ -5746,14 +5790,14 @@ async function saveDefaults() {
     return;
   }
   const gapMs = Number($("#gapMs").value);
-  const body = { legs, claim: $("#defClaim").checked };
+  const body = { legs, claim: $("#defClaim").checked, travelRelay: $("#travelRelay").checked };
   if (Number.isFinite(gapMs)) body.gapMs = gapMs;
   try {
     const s = await api("api/settings", { method: "POST", body });
     applySettings(s);
-    toast("运行默认已保存（对下一次运行生效）。");
+    toast("运行设置已保存（对下一次运行生效）。");
   } catch (e) {
-    humanErr(e, "保存默认失败");
+    humanErr(e, "保存设置失败");
   }
 }
 
@@ -5769,11 +5813,12 @@ async function toggleScheduler(ev) {
   }
 }
 
-// POST /api/settings 的响应就是完整 settings（{scheduler,claim,legs,gapMs,hours,host}）
+// POST /api/settings 的响应就是完整 settings（{scheduler,claim,travelRelay,legs,gapMs,hours,host}）
 function applySettings(s) {
   if (!s || !state.data) return;
   state.data.settings = {
     claim: s.claim,
+    travelRelay: !!s.travelRelay,
     legs: s.legs,
     gapMs: s.gapMs,
     hours: s.hours,

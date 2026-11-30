@@ -1,19 +1,13 @@
-// tests-shell/schedule-no-growth.test.mjs —— 排程去掉「成长任务」（CONTRACT §7/§8）
-// 与「默认全空 = 默认不排」（需求 4）的外壳回归。
+// tests-shell/schedule-no-growth.test.mjs —— 排程小时窗口回归（含 Issue #13 放开
+// growth 可选排程 + 「默认全空 = 默认不排」）。
 //
-// 排程小时窗口只认 mp|buddy|streak|travel|night（0.3.3 起新增 streak，§10.3）：
-//   - engine/schedule.SCHEDULE_WINDOWS 只有 09:00/21:00 travel、01:00 night
-//     （静态表，仅测试/文档引用；daemon 实际用 settings.hours）；
-//   - daemon 的 DEFAULT_SETTINGS.hours = { mp:[], buddy:[], streak:[], travel:[], night:[] }
-//     （默认全空 = 默认不排任何腿，留空即不排；用户显式写空的腿不会被默认值复活）；
-//   - 旧 settings.json 里遗留的 hours.growth 在读取时丢弃（/api/state 的
-//     scheduler.nextRuns 与 settings.hours 都不再出现 growth），tick 因此不会
-//     触发 growth job；
-//   - POST /api/settings 的 hours 只收 mp|buddy|streak|travel|night（写 growth
-//     也不报错、不生效；某条腿显式配了小时才会排程）；
-//   - 手动运行不受影响：POST /api/run {legs:["growth"]} 照常启动 growth job
-//     （LEGS 常量含 growth|mp|streak|buddy|travel|night，settings.legs 默认
-//     0.3.3 起为 ["growth","streak","travel"]，仍含 growth）。
+// 排程小时窗口支持全部 7 条腿（growth|mp|campaign|buddy|streak|travel|night）：
+//   - daemon 的 DEFAULT_SETTINGS.hours 全空 []（默认不排任何腿，留空即不排；
+//     用户显式写空的腿不会被默认值复活）；
+//   - 旧/新 settings.json 配了 hours.growth，或 POST /api/settings 传入
+//     hours.growth 时正常保留生效，到对应北京小时会触发 growth job；
+//   - 未知腿键（如 bogus）仍被 normalizeScheduleHours 丢弃；
+//   - 手动运行不受影响：POST /api/run {legs:["growth"]} 照常启动 growth job。
 
 import { test, describe, after } from "node:test"
 import assert from "node:assert/strict"
@@ -98,9 +92,9 @@ const post = (port, path, body) =>
 const tick = (ms = 80) => new Promise((r) => setTimeout(r, ms))
 
 describe("normalizeScheduleHours（纯函数）", () => {
-  test("growth 与未知键丢弃、0–23 整数去重升序、非法输入落空表（buddy/mp/streak/campaign 键保留）", () => {
-    // 旧 settings.json 的形状：growth 原样存在 → 归一后消失；buddy/mp/streak/campaign 是合法键
-    assert.deepEqual(normalizeScheduleHours({ growth: [9], travel: [21, 9, 9], night: [1, "x", 24, -1], buddy: [3, 3, "y", 25], mp: [8], streak: [6, 6], campaign: [10, 10] }), {
+  test("未知键丢弃、0–23 整数去重升序、非法输入落空表（全部 7 条腿键保留）", () => {
+    assert.deepEqual(normalizeScheduleHours({ growth: [9], bogus: [1], travel: [21, 9, 9], night: [1, "x", 24, -1], buddy: [3, 3, "y", 25], mp: [8], streak: [6, 6], campaign: [10, 10] }), {
+      growth: [9],
       mp: [8],
       campaign: [10],
       buddy: [3],
@@ -108,27 +102,24 @@ describe("normalizeScheduleHours（纯函数）", () => {
       travel: [9, 21],
       night: [1],
     })
-    const empty = { mp: [], campaign: [], buddy: [], streak: [], travel: [], night: [] }
-    assert.deepEqual(normalizeScheduleHours({ growth: [1, 2, 3] }), empty)
+    const empty = { growth: [], mp: [], campaign: [], buddy: [], streak: [], travel: [], night: [] }
+    assert.deepEqual(normalizeScheduleHours({ growth: [1, 2, 3] }), { ...empty, growth: [1, 2, 3] })
     assert.deepEqual(normalizeScheduleHours(null), empty)
     assert.deepEqual(normalizeScheduleHours([9, 21]), empty)
     assert.deepEqual(normalizeScheduleHours({ travel: "9,21" }), empty)
   })
 })
 
-describe("旧 settings.json 含 hours.growth 的升级读径", () => {
+describe("settings.hours 的 growth 可选排程读径", () => {
   const keep = []
   after(() => {
     for (const d of keep) cleanupSandbox(d)
     cleanupAllSandboxes()
   })
 
-  test("/api/state 的 settings.hours 与 scheduler.nextRuns 不含 growth；tick 不触发 growth job", async () => {
+  test("/api/state 的 settings.hours 与 scheduler.nextRuns 支持已配置的 hours.growth，tick 可触发 growth job", async () => {
     const stateDir = makeSandbox("wb-sched-").dir
     keep.push(stateDir)
-    // 老版写盘的形状：growth 窗口钉在当前**北京小时**（引擎把窗口小时按北京时间
-    // UTC+8 解释，CONTRACT §7/§8）——升级后 tick 绝不能因为它点火。取「对照触发」
-    // 那一脚的时间戳 t0+1000 来钉窗口，保证跨整点也必然命中。
     const t0 = Date.now()
     const nowHour = new Date(t0 + 1000 + 8 * 3600 * 1000).getUTCHours()
     writeFileSync(
@@ -140,48 +131,45 @@ describe("旧 settings.json 含 hours.growth 的升级读径", () => {
     try {
       const s = await (await get(h.port, "/api/state")).json()
       assert.equal(s.scheduler.enabled, true)
-      assert.deepEqual(Object.keys(s.settings.hours).sort(), ["buddy", "campaign", "mp", "night", "streak", "travel"], "hours 键限制为 mp|campaign|buddy|streak|travel|night（§11.1）")
-      assert.ok(!JSON.stringify(s.settings.hours).includes("growth"), "settings.hours 不含 growth")
+      assert.deepEqual(
+        Object.keys(s.settings.hours).sort(),
+        ["buddy", "campaign", "growth", "mp", "night", "streak", "travel"],
+        "hours 键覆盖全部 7 条腿",
+      )
+      assert.deepEqual(s.settings.hours.growth, [nowHour])
       assert.ok(
-        !s.scheduler.nextRuns.some(([leg]) => leg === "growth"),
-        `scheduler.nextRuns 不含 growth: ${JSON.stringify(s.scheduler.nextRuns)}`,
+        s.scheduler.nextRuns.some(([leg, hh]) => leg === "growth" && hh === nowHour),
+        `scheduler.nextRuns 应包含显式配置的 growth: ${JSON.stringify(s.scheduler.nextRuns)}`,
       )
 
-      // tick：当前小时只有（已被丢弃的）growth 窗口 → 不触发任何 job
       const job = h.ticks.checkScheduler(t0)
-      assert.equal(job, null, "growth 窗口被丢弃后，tick 不该触发 growth job")
-
-      // 对照：把 travel 窗口钉在同一北京小时 → tick 正常触发，且腿是 travel
-      const st = await post(h.port, "/api/settings", { hours: { travel: [nowHour] } })
-      assert.equal(st.status, 200)
-      const job2 = h.ticks.checkScheduler(t0 + 1000)
-      assert.ok(job2, "travel 窗口命中 → 触发")
-      assert.deepEqual(job2.legs, ["travel"])
+      assert.ok(job, "显式配了 hours.growth 时，tick 命中当前小时应触发 growth job")
+      assert.deepEqual(job.legs, ["growth"])
       await tick()
     } finally {
       await h.stop()
     }
   })
 
-  test("POST /api/settings 的 hours 只收 mp|buddy|streak|travel|night（growth 写进来不生效、不落盘；buddy/mp/streak 可配）", async () => {
+  test("POST /api/settings 的 hours 支持 7 条腿（含 growth），显式配置可落盘、未知键丢弃", async () => {
     const stateDir = makeSandbox("wb-sched-").dir
     keep.push(stateDir)
     const h = await boot(stateDir)
     try {
-      const st = await post(h.port, "/api/settings", { hours: { growth: [3], travel: [5], night: [2], buddy: [7], mp: [8], streak: [6] } })
+      const st = await post(h.port, "/api/settings", { hours: { growth: [3], travel: [5], night: [2], buddy: [7], mp: [8], streak: [6], bogus: [1] } })
       assert.equal(st.status, 200)
       const body = await st.json()
-      assert.deepEqual(Object.keys(body.hours).sort(), ["buddy", "campaign", "mp", "night", "streak", "travel"])
+      assert.deepEqual(Object.keys(body.hours).sort(), ["buddy", "campaign", "growth", "mp", "night", "streak", "travel"])
+      assert.deepEqual(body.hours.growth, [3], "growth 窗口可显式配置")
       assert.deepEqual(body.hours.travel, [5])
       assert.deepEqual(body.hours.night, [2])
       assert.deepEqual(body.hours.buddy, [7], "buddy 窗口可显式配置")
       assert.deepEqual(body.hours.mp, [8], "mp 窗口可显式配置")
       assert.deepEqual(body.hours.streak, [6], "streak 窗口可显式配置（§10.3）")
-      assert.ok(!JSON.stringify(body.hours).includes("growth"), "响应的 hours 不含 growth")
+      assert.ok(!("bogus" in body.hours))
 
       const onDisk = JSON.parse(readFileSync(join(stateDir, "settings.json"), "utf8"))
-      assert.ok(!("growth" in (onDisk.hours ?? {})), "落盘的 settings.json 不含 growth")
-      assert.deepEqual(onDisk.hours, { mp: [8], campaign: [], buddy: [7], streak: [6], travel: [5], night: [2] })
+      assert.deepEqual(onDisk.hours, { growth: [3], mp: [8], campaign: [], buddy: [7], streak: [6], travel: [5], night: [2] })
     } finally {
       await h.stop()
     }
@@ -193,7 +181,7 @@ describe("旧 settings.json 含 hours.growth 的升级读径", () => {
     const h = await boot(stateDir)
     try {
       const s = await (await get(h.port, "/api/state")).json()
-      assert.deepEqual(s.settings.hours, { mp: [], campaign: [], buddy: [], streak: [], travel: [], night: [] })
+      assert.deepEqual(s.settings.hours, { growth: [], mp: [], campaign: [], buddy: [], streak: [], travel: [], night: [] })
       assert.ok(!JSON.stringify(s.scheduler.nextRuns).includes("growth"))
       assert.deepEqual(s.scheduler.nextRuns, [], "默认全空 → nextRuns 为空（不排任何腿）")
       // settings.legs 默认 0.3.3 起含 streak（连登管家纯收益且幂等，默认做）
@@ -296,7 +284,7 @@ describe("排程时间留空 = 不排（需求 4）", () => {
     try {
       // 用户显式写空的 travel 保持空（不会被默认值复活），其余腿补默认（也是空）
       const s = await (await get(h.port, "/api/state")).json()
-      assert.deepEqual(s.settings.hours, { mp: [], campaign: [], buddy: [], streak: [], travel: [], night: [] })
+      assert.deepEqual(s.settings.hours, { growth: [], mp: [], campaign: [], buddy: [], streak: [], travel: [], night: [] })
 
       // 北京 09:00（UTC 01:00）— 旧行为的旅行窗口：现在 hours.travel=[] 不触发
       const at9 = Date.UTC(2026, 9, 31, 1, 0)
@@ -328,7 +316,7 @@ describe("排程时间留空 = 不排（需求 4）", () => {
     const h = await boot(stateDir)
     try {
       const s = await (await get(h.port, "/api/state")).json()
-      assert.deepEqual(s.settings.hours, { mp: [], campaign: [], buddy: [], streak: [], travel: [9, 21], night: [1] })
+      assert.deepEqual(s.settings.hours, { growth: [], mp: [], campaign: [], buddy: [], streak: [], travel: [9, 21], night: [1] })
       const at9 = Date.UTC(2026, 9, 31, 1, 0) // 北京 09:00
       const job = h.ticks.checkScheduler(at9)
       assert.ok(job, "升级用户的 travel 09:00 窗口照常触发")

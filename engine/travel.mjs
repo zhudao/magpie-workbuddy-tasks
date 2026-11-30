@@ -85,13 +85,100 @@ export async function ensureBuddy(acct, opts = {}) {
 
 // ---- 猫猫旅行 -------------------------------------------------------------------
 
-// runCatTravel(acct, opts) -> {ok, action, msg, credit?, restricted?}
-// 检查并执行猫猫旅行（领奖 / 派出）。
+function normalizeEpochSec(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n);
+}
+
+function notifyTravelStatus(acct, opts, info) {
+  if (!acct?.uid || typeof opts?.onTravelStatus !== "function") return;
+  try {
+    opts.onTravelStatus(acct.uid, info);
+  } catch {}
+}
+
+// departNextTrip(acct, opts, ctx) -> { ok, msg, restricted?, arriveAt?, serverNow? }
+// 从 state==="idle" 主分支与 arrived 领奖后自动续派两条路径共用。
+async function departNextTrip(acct, opts, ctx) {
+  let lid = null;
+  await ctx.breathe();
+  const cfgRes = await callJSON(acct, "chat", chatUrl(opts) + "/activity/growth/buddy/travel/config", { method: "GET" }, opts);
+  if (cfgRes.ok) {
+    const locs = cfgRes.data?.locations ?? [];
+    if (locs.length) lid = locs[0].id;
+  } else {
+    ctx.log?.(`buddy/travel/config query failed: ${cfgRes.msg}`);
+  }
+  if (lid == null) lid = 1;
+
+  // 先直接派，失败再修：B8 先查 Buddy 清单（选中态修复，有实例未选中 → switch
+  // 后重试一次），清单为空/查不到才补齐 first_buddy（其奖励即 Buddy 实例）重试
+  // 一次。判序（兄弟实现教训，signin.py:2096/2213）：上游把「还没领养猫猫」也回
+  // HTTP 403 —— 这是业务拒绝不是风控，必须**先于** restricted 判定处理。
+  let dep = await travelDepart(acct, lid, opts);
+  let switchMsg = "";
+  if (dep.data == null && isNoActiveBuddyMsg(dep.err)) {
+    const rep = await repairActiveBuddy(acct, opts);
+    if (rep.restricted) return { ok: false, msg: "派出旅行失败: 账号已被风控限制", restricted: true };
+    if (rep.state === "switched") {
+      switchMsg = `${rep.message}：`;
+      await ctx.breathe();
+      dep = await travelDepart(acct, lid, opts);
+      if (dep.restricted) return { ok: false, msg: `派出旅行失败: ${dep.err}`, restricted: true };
+      if (dep.data == null) return { ok: false, msg: `${rep.message}，但仍派出失败: ${dep.err}` };
+    } else if (rep.state === "switch_failed") {
+      return { ok: false, msg: `${rep.message}：${rep.error}` };
+    } else if (await ensureBuddy(acct, opts)) {
+      await ctx.breathe();
+      dep = await travelDepart(acct, lid, opts);
+      if (dep.restricted) return { ok: false, msg: `派出旅行失败: ${dep.err}`, restricted: true };
+    } else {
+      const why =
+        rep.state === "none"
+          ? "还没有 Buddy：需先完成并领取「领取一只 Buddy」任务（新建任务并发起对话）"
+          : rep.state === "list_failed"
+            ? `还没有 Buddy（Buddy 清单查询失败：${rep.error}）：需先完成并领取「领取一只 Buddy」任务（新建任务并发起对话）`
+            : `Buddy 清单已有 ${rep.instances.length} 个实例且已选中（${rep.current}），但上游拒绝派出（no active buddy）`;
+      return { ok: false, msg: why };
+    }
+  }
+  if (dep.restricted) return { ok: false, msg: `派出旅行失败: ${dep.err}`, restricted: true };
+  if (dep.data != null) {
+    const loc = dep.data.location?.name || "";
+    let arriveAt = normalizeEpochSec(dep.data.arrive_at);
+    let serverNow = normalizeEpochSec(dep.data.server_now);
+    const durH = Number(dep.data.duration_hours ?? dep.data.location?.duration_hours);
+    if (arriveAt == null && opts.travelRelay === true) {
+      const fresh = await travelStatus(acct, opts);
+      if (fresh.data) {
+        arriveAt = normalizeEpochSec(fresh.data.arrive_at);
+        serverNow = normalizeEpochSec(fresh.data.server_now);
+      }
+    }
+    if (arriveAt == null && Number.isFinite(durH) && durH > 0) {
+      const baseSec = serverNow ?? Math.floor(ctx.now() / 1000);
+      arriveAt = baseSec + Math.round(durH * 3600);
+      if (serverNow == null) serverNow = baseSec;
+    }
+    return {
+      ok: true,
+      arriveAt,
+      serverNow,
+      msg: `${switchMsg}猫猫已出发前往「${loc}」，预计数小时后归来！`,
+    };
+  }
+  return { ok: false, msg: `派出旅行失败: ${dep.err}` };
+}
+
+// runCatTravel(acct, opts) -> {ok, action, msg, credit?, restricted?, departed?, arriveAt?, serverNow?, dailyLimitReached?}
+// 检查并执行猫猫旅行（领奖 / 派出）。opts.travelRelay===true 时：arrived 领奖后若今日
+// 未达上限会同一轮继续派出下一趟，并返回下次预计 arriveAt 供守护进程自动接力。
 export async function runCatTravel(acct, opts = {}) {
   const ctx = ctxOf(opts);
 
   if (acct?.enterpriseId) {
-    return { ok: true, action: "skip", msg: "企业版账号无成长体系，跳过" };
+    return { ok: true, skipped: true, action: "skip", msg: "企业版账号无成长体系，跳过" };
   }
 
   // 1. 查询状态
@@ -111,10 +198,44 @@ export async function runCatTravel(acct, opts = {}) {
     );
     if (res.restricted) return { ok: false, msg: "领奖失败: 账号已被风控限制", restricted: true };
     if (res.benign403 && isNoUnclaimedTravelMsg(res.msg)) {
-      return { ok: true, action: "idle", msg: "没有可领取的旅行奖励，本轮跳过" };
+      notifyTravelStatus(acct, opts, { action: "idle", state: "idle", arriveAt: null, serverNow: null, dailyLimitReached: !!st.daily_limit_reached });
+      return { ok: true, skipped: true, action: "idle", msg: "没有可领取的旅行奖励，本轮跳过" };
     }
     if (res.ok) {
       const credit = res.data?.reward_credit ?? 0;
+      if (opts.travelRelay === true) {
+        const st2 = await travelStatus(acct, opts);
+        if (st2.restricted) {
+          return { ok: false, credit, msg: `旅行归来领奖成功！获得 ${credit} 积分，但重查状态时触发风控限制`, restricted: true };
+        }
+        const s2 = st2.data;
+        if (s2?.daily_limit_reached) {
+          notifyTravelStatus(acct, opts, { action: "claim", state: "idle", arriveAt: null, serverNow: normalizeEpochSec(s2.server_now), dailyLimitReached: true });
+          return { ok: true, action: "claim", credit, dailyLimitReached: true, msg: `旅行归来领奖成功！获得 ${credit} 积分（今日旅行次数已达上限）` };
+        }
+        if (s2?.state === "idle") {
+          const next = await departNextTrip(acct, opts, ctx);
+          if (next.restricted) {
+            return { ok: false, credit, msg: `旅行归来领奖成功！获得 ${credit} 积分，但续派触发风控限制`, restricted: true };
+          }
+          if (next.ok) {
+            notifyTravelStatus(acct, opts, { action: "depart", state: "traveling", arriveAt: next.arriveAt ?? null, serverNow: next.serverNow ?? null, dailyLimitReached: false });
+            return {
+              ok: true,
+              action: "claim",
+              departed: true,
+              credit,
+              arriveAt: next.arriveAt ?? null,
+              serverNow: next.serverNow ?? null,
+              dailyLimitReached: false,
+              msg: `旅行归来领奖成功！获得 ${credit} 积分；${next.msg}`,
+            };
+          }
+          notifyTravelStatus(acct, opts, { action: "claim", state: "idle", arriveAt: null, serverNow: null, dailyLimitReached: false });
+          return { ok: true, action: "claim", credit, msg: `旅行归来领奖成功！获得 ${credit} 积分（未继续派出：${next.msg}）` };
+        }
+      }
+      notifyTravelStatus(acct, opts, { action: "claim", state: "idle", arriveAt: null, serverNow: null, dailyLimitReached: !!st.daily_limit_reached });
       return { ok: true, action: "claim", credit, msg: `旅行归来领奖成功！获得 ${credit} 积分` };
     }
     return { ok: false, msg: `领奖失败: ${res.msg || `HTTP ${res.status}`}` };
@@ -122,87 +243,31 @@ export async function runCatTravel(acct, opts = {}) {
 
   if (state === "idle") {
     if (st.daily_limit_reached) {
-      return { ok: true, action: "idle", msg: "猫猫今日已完成旅行，明日 00:00 刷新" };
+      notifyTravelStatus(acct, opts, { action: "idle", state: "idle", arriveAt: null, serverNow: normalizeEpochSec(st.server_now), dailyLimitReached: true });
+      return { ok: true, skipped: true, action: "idle", dailyLimitReached: true, msg: "猫猫今日已完成旅行，明日 00:00 刷新" };
     }
-    // 派出旅行：官方前端要求 body 携带 {location_id}（目的地清单在
-    // travel/config）—— 空 body 会被拒 400 "invalid request"。
-    let lid = null;
-    await ctx.breathe();
-    const cfgRes = await callJSON(acct, "chat", chatUrl(opts) + "/activity/growth/buddy/travel/config", { method: "GET" }, opts);
-    if (cfgRes.ok) {
-      const locs = cfgRes.data?.locations ?? [];
-      if (locs.length) lid = locs[0].id;
-    } else {
-      ctx.log?.(`buddy/travel/config query failed: ${cfgRes.msg}`);
+    const next = await departNextTrip(acct, opts, ctx);
+    if (next.restricted) return { ok: false, msg: next.msg, restricted: true };
+    if (next.ok) {
+      notifyTravelStatus(acct, opts, { action: "depart", state: "traveling", arriveAt: next.arriveAt ?? null, serverNow: next.serverNow ?? null, dailyLimitReached: false });
+      return { ok: true, action: "depart", arriveAt: next.arriveAt ?? null, serverNow: next.serverNow ?? null, dailyLimitReached: false, msg: next.msg };
     }
-    if (lid == null) lid = 1;
-
-    // 先直接派，失败再修：B8 先查 Buddy 清单（选中态修复，有实例未选中 → switch
-    // 后重试一次），清单为空/查不到才补齐 first_buddy（其奖励即 Buddy 实例）重试
-    // 一次。判序（兄弟实现教训，signin.py:2096/2213）：上游把「还没领养猫猫」也回
-    // HTTP 403 —— 这是业务拒绝不是风控，必须**先于** restricted 判定处理，否则
-    // 没养猫的账号会被误冻（engine/upstream.mjs 已把白名单 403 归为 benign403
-    // 不带 restricted；这里再兜一层，msg 归一后精确全等，绝不模糊包含）。
-    let dep = await travelDepart(acct, lid, opts);
-    if (dep.data == null && isNoActiveBuddyMsg(dep.err)) {
-      // B8 修理性选中态修复（三态诊断见 engine/buddy.repairActiveBuddy）：
-      //   switched → 切换后重试一次；none → 走 ensureBuddy 补 first_buddy；
-      //   switch_failed → 如实报错（含上游 msg），绝不报成功；
-      //   already_selected / list_failed → 绝不动用户已选中的 Buddy / 状态不可判，
-      //     退回 ensureBuddy 老路（行为与旧版一致）。
-      const rep = await repairActiveBuddy(acct, opts);
-      if (rep.restricted) return { ok: false, msg: "派出旅行失败: 账号已被风控限制", restricted: true };
-      if (rep.state === "switched") {
-        await ctx.breathe();
-        dep = await travelDepart(acct, lid, opts);
-        if (dep.restricted) return { ok: false, msg: `派出旅行失败: ${dep.err}`, restricted: true };
-        if (dep.data != null) {
-          const loc = dep.data.location?.name || "";
-          return {
-            ok: true,
-            action: "depart",
-            msg: `${rep.message}：猫猫已出发前往「${loc}」，预计数小时后归来！`,
-          };
-        }
-        return { ok: false, msg: `${rep.message}，但仍派出失败: ${dep.err}` };
-      }
-      if (rep.state === "switch_failed") {
-        return { ok: false, msg: `${rep.message}：${rep.error}` };
-      }
-      if (await ensureBuddy(acct, opts)) {
-        await ctx.breathe();
-        dep = await travelDepart(acct, lid, opts);
-        if (dep.restricted) return { ok: false, msg: `派出旅行失败: ${dep.err}`, restricted: true };
-      } else {
-        // 三态诊断文案（B8）：清单为空 / 清单查不到 / 状态矛盾，绝不混为一谈
-        const why =
-          rep.state === "none"
-            ? "还没有 Buddy：需先完成并领取「领取一只 Buddy」任务（新建任务并发起对话）"
-            : rep.state === "list_failed"
-              ? `还没有 Buddy（Buddy 清单查询失败：${rep.error}）：需先完成并领取「领取一只 Buddy」任务（新建任务并发起对话）`
-              : `Buddy 清单已有 ${rep.instances.length} 个实例且已选中（${rep.current}），但上游拒绝派出（no active buddy）`;
-        return { ok: false, msg: why };
-      }
-    }
-    // 真风控 403（msg 不在白名单）：立即 restricted 透传，红线不变。
-    if (dep.restricted) return { ok: false, msg: `派出旅行失败: ${dep.err}`, restricted: true };
-    if (dep.data != null) {
-      const loc = dep.data.location?.name || "";
-      return { ok: true, action: "depart", msg: `猫猫已出发前往「${loc}」，预计数小时后归来！` };
-    }
-    return { ok: false, msg: `派出旅行失败: ${dep.err}` };
+    return { ok: false, msg: next.msg };
   }
 
   if (state === "traveling") {
     // B3：arrive_at/server_now（真机是 epoch **秒**）→ 「约 N 分钟后回来」。
     // 字符串 "null"/0/负数/非有限值一律按缺失处理（绝不显示 1970 或负数分钟）。
+    const arriveAt = normalizeEpochSec(st.arrive_at);
+    const serverNow = normalizeEpochSec(st.server_now);
+    notifyTravelStatus(acct, opts, { action: "traveling", state: "traveling", arriveAt, serverNow, dailyLimitReached: !!st.daily_limit_reached });
     const eta = etaMinutesOf(st, ctx.now());
-    if (eta === null) return { ok: true, action: "traveling", msg: "猫猫正在旅行途中，请稍后再来查看！" };
-    if (eta <= 0) return { ok: true, action: "traveling", msg: "猫猫已到预计返回时间，即将归来，稍后可领取奖励！" };
-    return { ok: true, action: "traveling", msg: `猫猫正在旅行途中，约 ${eta} 分钟后回来！` };
+    if (eta === null) return { ok: true, action: "traveling", arriveAt, serverNow, msg: "猫猫正在旅行途中，请稍后再来查看！" };
+    if (eta <= 0) return { ok: true, action: "traveling", arriveAt, serverNow, msg: "猫猫已到预计返回时间，即将归来，稍后可领取奖励！" };
+    return { ok: true, action: "traveling", arriveAt, serverNow, msg: `猫猫正在旅行途中，约 ${eta} 分钟后回来！` };
   }
 
-  return { ok: true, action: state, msg: `当前状态: ${state}` };
+  return { ok: true, skipped: true, action: state, msg: `当前状态: ${state}` };
 }
 
 // ---- 夜猫子任务（black_cat，23:00-08:00）----------------------------------------
@@ -228,11 +293,11 @@ export async function runNightTask(acct, opts = {}) {
     return { ok: false, earnedCredit: 0, logs: ["国际版不适用国内成长任务中心"] };
   }
   if (acct.enterpriseId) {
-    return { ok: true, earnedCredit: 0, logs: ["企业版账号无成长体系，跳过"] };
+    return { ok: true, skipped: true, earnedCredit: 0, logs: ["企业版账号无成长体系，跳过"] };
   }
   if (!inNightWindow(ctx.now())) {
     return {
-      ok: true, earnedCredit: 0,
+      ok: true, skipped: true, earnedCredit: 0,
       logs: [`[${name}] 当前不在 23:00-08:00 夜间窗口, 夜猫子任务跳过 (每日 01:00 自动执行)`],
     };
   }
@@ -251,10 +316,10 @@ export async function runNightTask(acct, opts = {}) {
   }
   if (!t) {
     push(`[${name}] 夜猫子任务今晚未下发，跳过（不是插件故障；可能活动已结束/今日已领/上游日切未完成）`);
-    return { ok: true, earnedCredit: 0, logs };
+    return { ok: true, skipped: true, earnedCredit: 0, logs };
   }
   if (t.acceptStatus === "claimed") {
-    return { ok: true, earnedCredit: 0, logs: [`[${name}] 夜猫子任务已领奖`] };
+    return { ok: true, skipped: true, earnedCredit: 0, logs: [`[${name}] 夜猫子任务已领奖`] };
   }
   if (t.acceptStatus === "not_accepted") {
     // 上游只对已接取的任务累计进度；夜猫子任务也必须先接取。

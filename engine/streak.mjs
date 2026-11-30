@@ -611,6 +611,7 @@ export async function runStreakSteward(acct, opts = {}) {
 
   if (!actions.makeup.used && !actions.gifts.length && !actions.redeemed.length && !actions.drawn) {
     push(`[${name}] 连登管家: 今日无可做的连登动作（已补过/已领过/无抽奖次数）`);
+    return { ok: true, skipped: true, earned, streak: state, logs, actions };
   }
   return { ok: true, earned, streak: state, logs, actions };
 }

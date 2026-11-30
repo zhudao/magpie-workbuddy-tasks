@@ -384,12 +384,14 @@ test("主回路：job 完成，步骤/结算/日志/上游调用顺序全部对�
   assert.equal(job.trigger, "manual", "/api/jobs 的 job 顶层 trigger");
   assert.equal(job.spec.trigger, "manual");
 
-  // 步骤：2 账号 × 3 腿，顺序固定 growth→travel→night；全部 ok
+  // 步骤：2 账号 × 3 腿，顺序固定 growth→travel→night；白天时段 night 诚实跳过（skip），其余 ok
   assert.deepEqual(
     job.steps.map((s) => `${s.uid}:${s.leg}`),
     [`${UID_OK}:growth`, `${UID_OK}:travel`, `${UID_OK}:night`, `${UID_EXP}:growth`, `${UID_EXP}:travel`, `${UID_EXP}:night`],
   );
-  for (const s of job.steps) assert.equal(s.state, "ok", `${s.uid}/${s.leg}: ${s.detail}`);
+  for (const s of job.steps) {
+    assert.equal(s.state, s.leg === "night" ? "skip" : "ok", `${s.uid}/${s.leg}: ${s.detail}`);
+  }
 
   // 结算：u-hh 成长 300+100+200+100+100+旅行20=820；u-oo 成长 100；共 920。
   // tasksLit 5→4：每日活跃（CONTRACT §7，每个账号 job 开始前的固定动作）先发

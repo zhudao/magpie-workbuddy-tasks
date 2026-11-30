@@ -73,6 +73,7 @@ function normalizeSpec(spec = {}) {
     // 任务级勾选（CONTRACT §3）：{uid: string[]} | null；growth/mp 腿据此只处理
     // 选中任务，buddy/travel/night 腿没有任务码，不受影响。
     taskCodes: normalizeTaskCodes(spec.taskCodes),
+    ...(typeof spec.travelRelay === "boolean" ? { travelRelay: spec.travelRelay } : {}),
   };
 }
 
@@ -464,6 +465,10 @@ export class JobRunner {
             // 接取被上游锁拒时落盘锁原因，领奖成功时记领奖日期并锁下一环。
             ...((leg === "growth" || leg === "mp") ? this._mpLockOpts(acct) : {}),
             ...(leg === "campaign" ? this._campaignOpts(acct) : {}),
+            ...(leg === "travel" ? {
+              travelRelay: job.spec.travelRelay ?? (typeof this.opts.travelRelay === "function" ? !!this.opts.travelRelay() : !!this.opts.travelRelay),
+              onTravelStatus: this.opts.onTravelStatus,
+            } : {}),
           };
           if (leg === "growth") res = await runGrowthTasks(acct, legOpts);
           else if (leg === "mp") res = await runMiniProgramTasks(acct, legOpts);
@@ -486,16 +491,20 @@ export class JobRunner {
         const credit = Number(res?.credit ?? res?.earnedCredit ?? res?.earned ?? 0) || 0;
         const energy = Number(res?.energy ?? 0) || 0;
         const ok = res?.ok !== false;
+        const skipped = ok && res?.skipped === true;
         let detail = "";
         if (leg === "growth") {
-          detail = `${ok ? "完成" : "失败"}；+${credit} 积分, 点亮 ${res?.lit ?? 0}, 领取 ${res?.claimed ?? 0}`;
+          detail = skipped
+            ? (res?.logs ?? []).slice(-1)[0] || "无可执行或可领奖任务，跳过"
+            : `${ok ? "完成" : "失败"}；+${credit} 积分, 点亮 ${res?.lit ?? 0}, 领取 ${res?.claimed ?? 0}`;
         } else if (leg === "travel") {
-          detail = res?.msg || (ok ? "完成" : "失败");
+          detail = res?.msg || (ok ? (skipped ? "本轮跳过" : "完成") : "失败");
         } else {
           // mp / streak / buddy / night 腿返回 logs：步骤 detail 取最后一条人读日志
-          detail = (res?.logs ?? []).slice(-1)[0] || (ok ? "完成" : "失败");
+          detail = (res?.logs ?? []).slice(-1)[0] || (ok ? (skipped ? "无可执行任务，跳过" : "完成") : "失败");
         }
-        this._finishStep(job, step, ok ? "ok" : "fail", detail, credit, energy);
+        const state = !ok ? "fail" : skipped ? "skip" : "ok";
+        this._finishStep(job, step, state, detail, credit, energy);
         if (ok) {
           job.totals.credit += credit;
           job.totals.energy += energy;
