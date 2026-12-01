@@ -1,6 +1,6 @@
 {
   "name": "magpie-workbuddy-tasks",
-  "version": "0.4.6",
+  "version": "0.4.8",
   "description": "WorkBuddy 成长/旅行/夜猫任务批量自动化：复用 magpie 已登录账号，本地看板 + 小时排程 + Agent 工具",
   "type": "module",
   "main": "./index.mjs",
@@ -23,6 +23,14 @@
     "magpie-plugin"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jichie/magpie-workbuddy-tasks.git"
+  },
+  "homepage": "https://github.com/jichie/magpie-workbuddy-tasks#readme",
+  "bugs": {
+    "url": "https://github.com/jichie/magpie-workbuddy-tasks/issues"
+  },
   "scripts": {
     "test": "node --test \"tests/**/*.test.mjs\" \"tests-shell/**/*.test.mjs\" \"tests-e2e/**/*.test.mjs\""
   },

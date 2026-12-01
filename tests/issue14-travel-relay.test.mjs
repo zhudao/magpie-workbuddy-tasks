@@ -259,4 +259,149 @@ test("daemon：travelRelay 默认 false；启用后按 arriveAt + 随机延迟�
   }
 });
 
+test("daemon：中途启用 travelRelay 时补探在途/待领猫猫，且跨北京日零点不误清在途接力", async () => {
+  const keep = [];
+  const cfgSb = makeSandbox("wb-relay-sync-cfg-");
+  const stSb = makeSandbox("wb-relay-sync-st-");
+  keep.push(cfgSb.dir, stSb.dir);
+
+  const UID_TRAVEL = "u-sync-travel";
+  const UID_ARRIVED = "u-sync-arrived";
+  writeFileSync(
+    join(cfgSb.dir, "plugin-auth.json"),
+    JSON.stringify({
+      workbuddy: {
+        type: "oauth",
+        accountId: UID_TRAVEL,
+        uid: UID_TRAVEL,
+        access: "acc-1",
+        refresh: "ref-1",
+        expires: DAY_MS + 86400_000,
+        nickname: "晚班猫",
+      },
+      "workbuddy#second": {
+        type: "oauth",
+        accountId: UID_ARRIVED,
+        uid: UID_ARRIVED,
+        access: "acc-2",
+        refresh: "ref-2",
+        expires: DAY_MS + 86400_000,
+        nickname: "已到猫",
+      },
+    }),
+  );
+
+  // 北京时间 22:00（UTC 14:00）
+  let curMs = Date.UTC(2026, 10, 30, 14, 0, 0);
+  // 晚班猫次日凌晨 02:00 到达（跨零点 4 小时）
+  const overnightArriveSec = Math.floor((curMs + 4 * 3600_000) / 1000);
+  let arrivedClaimed = false;
+  let overnightClaimed = false;
+
+  const fetch = async (url) => {
+    const p = new URL(url).pathname;
+    if (p === "/v2/report") {
+      return { status: 200, text: async () => JSON.stringify({ code: 0, msg: "ok", data: {} }) };
+    }
+    if (p === "/activity/growth/buddy/travel/status") {
+      // 按测试阶段区分两只猫的状态：第一轮 syncTravelRelay 时用 arrivedClaimed 控制
+      if (!arrivedClaimed) {
+        // 首次调用返回 traveling（晚班猫），第二次返回 arrived（已到猫）
+        fetch._idx = (fetch._idx || 0) + 1;
+        if (fetch._idx === 1) {
+          return {
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                code: 0,
+                msg: "ok",
+                data: { state: "traveling", arrive_at: overnightArriveSec, server_now: Math.floor(curMs / 1000), daily_limit_reached: false },
+              }),
+          };
+        }
+        return {
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              code: 0,
+              msg: "ok",
+              data: { state: "arrived", arrive_at: 0, server_now: Math.floor(curMs / 1000), daily_limit_reached: false },
+            }),
+        };
+      }
+      return {
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            code: 0,
+            msg: "ok",
+            data: { state: "arrived", arrive_at: 0, server_now: Math.floor(curMs / 1000), daily_limit_reached: true },
+          }),
+      };
+    }
+    if (p === "/activity/growth/buddy/travel/claim") {
+      if (curMs < overnightArriveSec * 1000) arrivedClaimed = true;
+      else overnightClaimed = true;
+      return { status: 200, text: async () => JSON.stringify({ code: 0, msg: "ok", data: { reward_credit: 15 } }) };
+    }
+    if (p === "/v2/activity/growth/tasks" || p === "/activity/growth/streak" || p === "/v2/activity/growth/energy") {
+      return { status: 200, text: async () => JSON.stringify({ code: 0, msg: "ok", data: { tasks: [], balance: 0 } }) };
+    }
+    return { status: 404, text: async () => "{}" };
+  };
+
+  const h = await startDaemon({
+    port: 0,
+    cfgDir: cfgSb.dir,
+    stateDir: stSb.dir,
+    noTimers: true,
+    skipExistingCheck: true,
+    now: () => curMs,
+    sleep: async (ms) => { curMs += ms; },
+    travelRelayJitterMs: 60_000,
+    fetch,
+  });
+
+  try {
+    const base = `http://127.0.0.1:${h.port}`;
+    await fetchNode(`${base}/api/settings`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scheduler: true, travelRelay: true }),
+    });
+
+    // 模拟未手动跑过 travel 腿，直接同步已有在途/待领状态
+    const synced = await h.ticks.syncTravelRelay();
+    assert.equal(synced, 2, "应同时登记在途猫和已归来待领猫");
+
+    const s1 = await (await fetchNode(`${base}/api/state`)).json();
+    assert.equal(s1.scheduler.travelRelay.pending.length, 2);
+
+    // 2 分钟后已到猫应先触发
+    curMs += 120_000;
+    const j1 = h.ticks.checkScheduler(curMs);
+    assert.ok(j1);
+    await h.runner.wait(j1.id);
+    assert.equal(arrivedClaimed, true);
+
+    // 跨过北京零点（来到 2026-12-01 00:30）—— 晚班猫仍在途，不得被零点清理抹掉！
+    curMs = Date.UTC(2026, 10, 30, 16, 30, 0);
+    assert.equal(h.ticks.checkScheduler(curMs), null);
+    const sMid = await (await fetchNode(`${base}/api/state`)).json();
+    assert.equal(sMid.scheduler.travelRelay.pending.length, 1);
+    assert.equal(sMid.scheduler.travelRelay.pending[0].uid, UID_TRAVEL);
+
+    // 到次日凌晨 02:02（到达 + 60s 抖动后），晚班猫顺利接力领奖
+    curMs = overnightArriveSec * 1000 + 90_000;
+    const j2 = h.ticks.checkScheduler(curMs);
+    assert.ok(j2, "跨天行程到达后必须照常触发接力");
+    await h.runner.wait(j2.id);
+    assert.equal(overnightClaimed, true);
+  } finally {
+    await h.stop();
+    for (const d of keep) cleanupSandbox(d);
+    cleanupAllSandboxes();
+  }
+});
+
 const fetchNode = globalThis.fetch;

@@ -1479,7 +1479,15 @@ details[open] > .acct-tasks-summary { color: var(--ink-2); border-bottom: 1px so
 .hour-row .input { flex: 1; width: auto; max-width: none; min-width: 0; min-height: 30px; }
 .hour-row .hint { display: none; }
 .hour-actions { grid-column: 2; justify-content: flex-end; }
-.hours-note { margin-top: -4px; }
+.hours-extra .adv-body { padding: 10px 12px; }
+.hours-footer {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.hours-footer .ghost-btn { flex: 0 0 auto; }
+.hours-note { margin-top: 0; flex: 1 1 auto; min-width: 0; }
 
 .sched-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .sched-block {
@@ -2370,6 +2378,7 @@ details[open] > .heat-summary::before { transform: rotate(45deg); margin-top: 0;
   .acct-frozen { box-shadow: inset 2.5px 0 0 var(--danger); }
   .hours { grid-template-columns: minmax(0, 1fr); }
   .hour-actions { grid-column: auto; }
+  .hours-footer { flex-direction: column; align-items: flex-end; }
   .acct-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 10px 16px; }
   .batchbar { margin: 10px 12px 12px; padding: 12px 14px; border-radius: 14px; }
   .batch-main { align-items: flex-start; }

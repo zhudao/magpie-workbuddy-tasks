@@ -5658,6 +5658,8 @@ function nextRunItems(runs) {
   return items;
 }
 
+let lastHasExtraHours = false;
+
 function renderScheduler() {
   const d = state.data;
   if (!d) return;
@@ -5665,15 +5667,20 @@ function renderScheduler() {
   const settings = d.settings ?? {};
 
   setChecked($("#schedEnabled"), sch.enabled);
-  // 小时窗口默认暴露五条腿：成长任务 / 小程序链式任务 / 连登管家 / Buddy 盲盒 / 猫猫旅行
-  //（活动任务与夜猫子仍在后端支持排程 hours.campaign / hours.night，保存时不传这两键
-  // 以保留现值）。全部腿默认 []（留空 = 不排程）。
+  // 排程界面覆盖后端全部 7 条腿（常用 4 项直出 + 按需 3 项折叠）：全部腿默认 []（留空 = 不排程）。
   const hours = settings.hours ?? {};
   setVal($("#hoursGrowth"), (hours.growth ?? []).join(","));
   setVal($("#hoursMp"), (hours.mp ?? []).join(","));
+  setVal($("#hoursCampaign"), (hours.campaign ?? []).join(","));
   setVal($("#hoursStreak"), (hours.streak ?? []).join(","));
   setVal($("#hoursBuddy"), (hours.buddy ?? []).join(","));
   setVal($("#hoursTravel"), (hours.travel ?? []).join(","));
+  setVal($("#hoursNight"), (hours.night ?? []).join(","));
+  // 按需排程项默认折叠；若检测到已有非空配置则首次自动展开，避免配置了却找不到入口。
+  const extraEl = $("#hoursExtra");
+  const hasExtra = !!(hours.growth?.length || hours.campaign?.length || hours.buddy?.length);
+  if (extraEl && hasExtra && !lastHasExtraHours) extraEl.open = true;
+  lastHasExtraHours = hasExtra;
   setChecked($("#defClaim"), settings.claim);
   setChecked($("#travelRelay"), !!settings.travelRelay);
   // gapMs = 上游调用间距（风控红线：任意两次上游调用 ≥1s）。回填与后端 upstreamGapMs()
@@ -5707,12 +5714,17 @@ function renderScheduler() {
           ),
         );
       }
+      const nowD = new Date();
       for (const rel of relayPending) {
         const d = new Date(Number(rel.relayAtMs) || 0);
         if (!Number.isFinite(d.getTime())) continue;
+        const sameDay =
+          d.getFullYear() === nowD.getFullYear() &&
+          d.getMonth() === nowD.getMonth() &&
+          d.getDate() === nowD.getDate();
         nr.append(
           el("div", { class: "next-run" },
-            el("time", { text: `约 ${p(d.getHours())}:${p(d.getMinutes())}` }),
+            el("time", { text: `${sameDay ? "约" : "明天"} ${p(d.getHours())}:${p(d.getMinutes())}` }),
             el("span", { text: `猫猫旅行接力 · ${rel.nickname || rel.uid}` }),
           ),
         );
@@ -5763,20 +5775,25 @@ function parseHoursInput(v) {
 }
 
 async function saveHours() {
-  // 排程界面暴露：成长任务 / 小程序链式任务 / 连登管家 / Buddy 盲盒 / 猫猫旅行（留空 = 不排程）。
-  // **活动任务与夜猫子没有输入框**（后端仍支持它们的小时窗口），这里故意不传这两条腿：
-  // daemon 的 /api/settings 对 hours 按键合并，省略 = 保留现值。
+  // 排程界面覆盖全部 7 条腿（留空 = [] 不排程）。
+  const nightHours = parseHoursInput($("#hoursNight").value);
   const hours = {
     growth: parseHoursInput($("#hoursGrowth").value),
     mp: parseHoursInput($("#hoursMp").value),
+    campaign: parseHoursInput($("#hoursCampaign").value),
     streak: parseHoursInput($("#hoursStreak").value),
     buddy: parseHoursInput($("#hoursBuddy").value),
     travel: parseHoursInput($("#hoursTravel").value),
+    night: nightHours,
   };
   try {
     const s = await api("api/settings", { method: "POST", body: { hours } });
     applySettings(s);
-    toast("小时窗口已保存，排程立即生效。");
+    if (nightHours.some((h) => h >= 8 && h < 23)) {
+      toast("小时窗口已保存；提示：夜猫子仅北京时间 23:00–08:00 有效，非此时段会被跳过。", "warn");
+    } else {
+      toast("小时窗口已保存，排程立即生效。");
+    }
   } catch (e) {
     humanErr(e, "保存窗口失败");
   }
@@ -6075,6 +6092,11 @@ function handleSSE(evt) {
     const legs = (evt.legs ?? []).map(legName).join(" + ");
     if (evt.event === "fire") {
       toast(`排程触发：${evt.hour}:00 窗口 · ${legs}`);
+      loadState({ quiet: true });
+    } else if (evt.event === "relay") {
+      toast("排程触发：猫猫旅行自动接力");
+      loadState({ quiet: true });
+    } else if (evt.event === "relay-sync") {
       loadState({ quiet: true });
     } else if (evt.event === "skip") {
       toast(`排程跳过 ${evt.hour}:00 窗口（${legs || "—"}）：${evt.reason || "无可参与账号"}`, "warn", 7000);

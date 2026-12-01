@@ -79,9 +79,9 @@ import { beijingDateKey, beijingHour, DEFAULT_GAP_MS, MIN_UPSTREAM_GAP_MS } from
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const VERSION = (() => {
   try {
-    return String(JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8")).version || "0.4.6")
+    return String(JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8")).version || "0.4.8")
   } catch {
-    return "0.4.6"
+    return "0.4.8"
   }
 })()
 
@@ -599,7 +599,7 @@ export function computeServeUrl({ hostHeader, publicUrl, bindHost, port } = {}) 
 // ---- 引擎装载（engine/* 由另一个 agent 编写；缺失时全部优雅降级） ---------
 
 async function loadEngine(log) {
-  const eng = { store: null, runner: null, tasks: null, upstream: null, credits: null, miniprogram: null, usage: null, errors: [] }
+  const eng = { store: null, runner: null, tasks: null, upstream: null, credits: null, miniprogram: null, travel: null, usage: null, errors: [] }
   const want = [
     ["store", "./engine/store.mjs"],
     ["runner", "./engine/runner.mjs"],
@@ -621,6 +621,8 @@ async function loadEngine(log) {
     // 加载不了），这里单独登记是为了快照合并（fetchMPTasks）与 accept/claim
     // 分流（acceptMPTasks/claimMPTask）能拿到具名模块引用。
     ["miniprogram", "./engine/miniprogram.mjs"],
+    // 猫猫旅行（Issue #14）：启用 travelRelay 或守护进程启动时补探在途/待领猫猫状态。
+    ["travel", "./engine/travel.mjs"],
   ]
   for (const [name, spec] of want) {
     try {
@@ -843,11 +845,23 @@ export async function startDaemon(opts = {}) {
   }
 
   function pruneTravelRelay(today = beijingDateKey(now())) {
+    let changed = false
     for (const [uid, rec] of Object.entries(travelRelayMap)) {
-      if (!rec || typeof rec !== "object" || rec.dayKey !== today) {
+      if (!rec || typeof rec !== "object") {
         delete travelRelayMap[uid]
+        changed = true
+        continue
+      }
+      if (rec.dayKey !== today) {
+        // 昨日已达上限或昨日无待接力行程的记录随日切清零；
+        // 但昨晚出发、今天才到达的跨天在途行程（!dailyLimitReached && relayAtMs > 0）必须保留！
+        if (rec.dailyLimitReached || !(rec.relayAtMs > 0)) {
+          delete travelRelayMap[uid]
+          changed = true
+        }
       }
     }
+    return changed
   }
 
   function recordTravelStatus(uid, info) {
@@ -879,24 +893,106 @@ export async function startDaemon(opts = {}) {
       saveTravelRelay()
       return
     }
-    if (travelRelayMap[uid]) {
-      travelRelayMap[uid] = { ...travelRelayMap[uid], dayKey: today, relayAtMs: 0 }
-      saveTravelRelay()
+    travelRelayMap[uid] = {
+      ...(travelRelayMap[uid] && typeof travelRelayMap[uid] === "object" ? travelRelayMap[uid] : {}),
+      dayKey: today,
+      arriveAtMs: 0,
+      relayAtMs: 0,
+      dailyLimitReached: false,
     }
+    saveTravelRelay()
   }
 
   function travelRelayPendingList(nowMs = now()) {
-    const today = beijingDateKey(nowMs)
     const accts = eligibleNow()
     const nameMap = new Map(accts.map((a) => [a.uid, a.nickname || a.uid]))
     const out = []
     for (const [uid, rec] of Object.entries(travelRelayMap)) {
-      if (!nameMap.has(uid) || !rec || rec.dayKey !== today || rec.dailyLimitReached) continue
+      if (!nameMap.has(uid) || !rec || rec.dailyLimitReached) continue
       if (!(rec.relayAtMs > 0)) continue
       out.push({ uid, nickname: nameMap.get(uid), arriveAtMs: rec.arriveAtMs || 0, relayAtMs: rec.relayAtMs })
     }
     out.sort((a, b) => a.relayAtMs - b.relayAtMs)
     return out
+  }
+
+  // 当用户中途打开「猫猫旅行自动接力」或守护进程重启时，补查尚未登记的账号旅行状态：
+  // 若猫猫已先出发在途（traveling）或已经回来待领奖（arrived），立即补写 travel-relay.json
+  // 并在看板「下一次运行」与日志里体现，避免干等到次日定时窗口。
+  let travelSyncBusy = false
+  async function syncTravelRelay({ force = false } = {}) {
+    if (stopped || travelSyncBusy || !settings.scheduler || !settings.travelRelay) return 0
+    const travelStatusFn = engine?.travel?.travelStatus
+    if (typeof travelStatusFn !== "function") return 0
+    if (runner?.current?.()) return 0
+    travelSyncBusy = true
+    let queued = 0
+    try {
+      const today = beijingDateKey(now())
+      if (pruneTravelRelay(today)) saveTravelRelay()
+      const accts = eligibleNow()
+      for (const acct of accts) {
+        if (stopped || runner?.current?.()) break
+        const uid = String(acct.uid ?? "")
+        if (!uid) continue
+        const existing = travelRelayMap[uid]
+        const hasPending = existing && !existing.dailyLimitReached && existing.relayAtMs > 0
+        const checkedToday = existing && existing.dayKey === today
+        if (!force && (hasPending || checkedToday)) continue
+        try {
+          await sleepFn(1000) // 限速红线：不与刚结束/进行中的调用贴发
+          if (stopped || runner?.current?.()) break
+          const stRes = await travelStatusFn(acct, engineOpts(acct))
+          if (stRes?.restricted) {
+            log(`[travel-relay] ${acct.nickname || uid} 补查旅行状态触发风控提示，跳过（不冻结）`)
+            continue
+          }
+          const st = stRes?.data
+          if (!st) continue
+          const curNow = now()
+          const curToday = beijingDateKey(curNow)
+          const stName = String(st.state ?? "")
+          const toSec = (v) => {
+            const n = Number(v)
+            if (!Number.isFinite(n) || n <= 0) return null
+            return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n)
+          }
+          if (st.daily_limit_reached) {
+            recordTravelStatus(uid, { dailyLimitReached: true })
+          } else if (stName === "traveling") {
+            const arriveAt = toSec(st.arrive_at)
+            const serverNow = toSec(st.server_now)
+            if (arriveAt) {
+              recordTravelStatus(uid, { arriveAt, serverNow, dailyLimitReached: false })
+              queued += 1
+              log(`[travel-relay] 已同步在途行程：${acct.nickname || uid}，预计 ${new Date(travelRelayMap[uid].relayAtMs).toISOString()} 接力`)
+            }
+          } else if (stName === "arrived") {
+            const jitterMs = pickTravelRelayJitterMs()
+            travelRelayMap[uid] = {
+              dayKey: curToday,
+              arriveAtMs: curNow,
+              relayAtMs: Math.round(curNow + jitterMs),
+              dailyLimitReached: false,
+            }
+            saveTravelRelay()
+            queued += 1
+            log(`[travel-relay] 发现待领奖猫猫：${acct.nickname || uid}，约 ${Math.round(jitterMs / 1000)}s 后自动领奖并续派`)
+          } else {
+            travelRelayMap[uid] = { dayKey: curToday, arriveAtMs: 0, relayAtMs: 0, dailyLimitReached: false }
+            saveTravelRelay()
+          }
+        } catch (e) {
+          log(`[travel-relay] ${acct.nickname || uid} 状态同步失败：${shortErr(e)}`)
+        }
+      }
+      if (queued > 0) {
+        broadcast({ kind: "scheduler", event: "relay-sync", count: queued })
+      }
+      return queued
+    } finally {
+      travelSyncBusy = false
+    }
   }
 
   // 已结束/未开始的活动记忆表（uid -> Map<activityCode, reason>）：
@@ -1909,13 +2005,13 @@ export async function startDaemon(opts = {}) {
       // 按各账号到达时间 + 随机风控抖动到点触发，每日名额用完自动停止，次日重置。
       if (settings.travelRelay) {
         const today = beijingDateKey(nowMs)
-        pruneTravelRelay(today)
+        if (pruneTravelRelay(today)) saveTravelRelay()
         const eligible = eligibleNow()
         const dueUids = eligible
           .map((a) => a.uid)
           .filter((uid) => {
             const rec = travelRelayMap[uid]
-            return rec && rec.dayKey === today && !rec.dailyLimitReached && rec.relayAtMs > 0 && nowMs >= rec.relayAtMs
+            return rec && !rec.dailyLimitReached && rec.relayAtMs > 0 && nowMs >= rec.relayAtMs
           })
         if (dueUids.length) {
           for (const uid of dueUids) {
@@ -3493,6 +3589,7 @@ export async function startDaemon(opts = {}) {
         json(res, 400, { error: `请求体不是合法 JSON：${shortErr(e)}` })
         return
       }
+      const wasRelayActive = settings.scheduler && settings.travelRelay
       if (typeof body.scheduler === "boolean") settings.scheduler = body.scheduler
       if (typeof body.claim === "boolean") settings.claim = body.claim
       if (typeof body.travelRelay === "boolean") settings.travelRelay = body.travelRelay
@@ -3523,6 +3620,9 @@ export async function startDaemon(opts = {}) {
         }
       }
       saveSettings()
+      if (opts.noTimers !== true && settings.scheduler && settings.travelRelay && !wasRelayActive) {
+        syncTravelRelay().catch(() => {})
+      }
       json(res, 200, {
         scheduler: settings.scheduler,
         claim: settings.claim,
@@ -3988,6 +4088,11 @@ export async function startDaemon(opts = {}) {
     every(15000, checkMagpie)
     every(30000, checkScheduler)
     every(1000, watchJobTick)
+    if (settings.scheduler && settings.travelRelay) {
+      setTimeout(() => {
+        if (!stopped) syncTravelRelay().catch(() => {})
+      }, 1500).unref?.()
+    }
   }
 
   log(`守护进程就绪：http://${host}:${port}（state: ${stateDir}）`)
@@ -4024,6 +4129,7 @@ export async function startDaemon(opts = {}) {
       checkPluginsFile,
       checkMagpie,
       checkScheduler,
+      syncTravelRelay,
       watchJob: watchJobTick,
       ssePing, // P3-3：手动驱动一次 SSE 注释心跳行
     },
