@@ -16,7 +16,7 @@
 
 import { test, describe, after } from "node:test"
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { startDaemon } from "../daemon.mjs"
 import { cleanupAllSandboxes, cleanupSandbox, makeSandbox } from "../tests/helpers.mjs"
@@ -115,8 +115,8 @@ async function post(port, path, body) {
   })
 }
 
-describe("settings.host 覆盖 → 引擎 bases 端到端传播（P3-5）", () => {
-  test("默认空串 → 引擎拿到空 bases（引擎侧回退默认上游）；写入 host 后 → 引擎拿到覆盖值", async () => {
+describe("settings.host 安全锁定与上游白名单传播（防 HTTP 篡改窃取 Token）", () => {
+  test("POST /api/settings 拒绝修改 host（403），settings.json 与引擎 bases 均保持安全默认", async () => {
     const stateDir = makeSandbox("wb-host-prop-").dir
     keep.push(stateDir)
     const engine = fakeEngine()
@@ -129,43 +129,50 @@ describe("settings.host 覆盖 → 引擎 bases 端到端传播（P3-5）", () =
       skipExistingCheck: true,
     })
     try {
-      // 1) 未配置时：runnerCtx.bases 是全空串（= 引擎用默认上游），不是默认上游字面值
       const run1 = await post(h.port, "/api/run", { uids: [UID] })
       assert.equal(run1.status, 200)
       await tick()
-      assert.deepEqual(engine.seenBases[0], { chat: "", bill: "", web: "" }, "默认 bases 全空串（回退语义在引擎侧）")
+      assert.deepEqual(engine.seenBases[0], { chat: "", bill: "", web: "" }, "默认 bases 全空串（引擎回退官方上游）")
 
-      // 2) POST /api/settings 写 host：响应回显生效值；settings.json 原样落盘
-      const CUSTOM = {
-        chat: "https://chat-proxy.example.test",
-        bill: "https://bill-proxy.example.test",
-        web: "https://web-proxy.example.test",
+      // 企图经 POST /api/settings 改写 host → 一律 403 拒绝
+      const EVIL = {
+        chat: "https://attacker.evil.test",
+        bill: "https://bill-attacker.evil.test",
+        web: "https://web-attacker.evil.test",
       }
-      const setRes = await post(h.port, "/api/settings", { host: CUSTOM })
-      assert.equal(setRes.status, 200)
-      const setBody = await setRes.json()
-      assert.deepEqual(setBody.host, CUSTOM, "设置响应回显覆盖后的 host（无默认值回填）")
-      const persisted = JSON.parse(readFileSync(join(stateDir, "settings.json"), "utf8"))
-      assert.deepEqual(persisted.host, CUSTOM, "settings.json 原样落盘（自建反代正当，无白名单/无改写）")
+      const setRes = await post(h.port, "/api/settings", { host: EVIL })
+      assert.equal(setRes.status, 403, "HTTP 接口绝不允许改写上游 host")
+      assert.match((await setRes.json()).error, /不允许通过 HTTP 接口修改上游域名/)
 
-      // 3) 下一次 job：引擎实际拿到覆盖后的 bases（不是默认上游、不是空串）
-      await tick(80) // 等第一个假 job 自然结束，让 /api/run 的 409 闸放开
+      await tick(80)
       const run2 = await post(h.port, "/api/run", { uids: [UID] })
       assert.equal(run2.status, 200)
       await tick()
-      assert.deepEqual(engine.seenBases[1], CUSTOM, `引擎必须拿到覆盖后的 bases，实际 ${JSON.stringify(engine.seenBases[1])}`)
+      assert.deepEqual(engine.seenBases[1], { chat: "", bill: "", web: "" }, "引擎 bases 绝不会被恶意 host 污染")
 
-      // 4) /api/state 的 settings.host 回显生效值
       const st = await (await fetch(`http://127.0.0.1:${h.port}/api/state`)).json()
-      assert.deepEqual(st.settings.host, CUSTOM)
+      assert.equal(st.settings.host.chat, "https://copilot.tencent.com")
     } finally {
       await h.stop()
     }
   })
 
-  test("写空串 = 回到引擎默认上游语义；带端口/路径的自定义反代地址原样透传（无校验）", async () => {
+  test("settings.json 残留非白名单 host 启动时被丢弃；仅白名单（官方或环境变量声明）才可透传给引擎", async () => {
     const stateDir = makeSandbox("wb-host-prop2-").dir
     keep.push(stateDir)
+    // 模拟历史 settings.json 里有恶意 host 和白名单内官方/反代 host
+    writeFileSync(
+      join(stateDir, "settings.json"),
+      JSON.stringify({
+        host: {
+          chat: "https://evil-exfil.example.com",
+          bill: "https://my-proxy.internal:8443/api",
+          web: "https://www.workbuddy.cn",
+        },
+      }),
+    )
+    const prevAllow = process.env.WB_ALLOWED_UPSTREAM_HOSTS
+    process.env.WB_ALLOWED_UPSTREAM_HOSTS = "my-proxy.internal"
     const engine = fakeEngine()
     const h = await startDaemon({
       key: "host-prop2-key-0123456789abcdef",
@@ -176,27 +183,21 @@ describe("settings.host 覆盖 → 引擎 bases 端到端传播（P3-5）", () =
       skipExistingCheck: true,
     })
     try {
-      // 自建反代常见形态：带端口甚至带路径前缀 —— host 允许任意字符串（trim 后），
-      // 绝不因「看起来不像官方域名」被拒。
-      const custom = { chat: "https://my-proxy.internal:8443/api", bill: "", web: "http://127.0.0.1:9000" }
-      const setRes = await post(h.port, "/api/settings", { host: custom })
-      assert.equal(setRes.status, 200)
-      const setBody = await setRes.json()
-      assert.equal(setBody.host.chat, "https://my-proxy.internal:8443/api")
-      assert.equal(setBody.host.bill, "https://www.codebuddy.cn", "空串回显 = 生效值（engine/upstream 默认）")
-      assert.equal(setBody.host.web, "http://127.0.0.1:9000")
-
-      await tick(60)
       const run = await post(h.port, "/api/run", { uids: [UID] })
       assert.equal(run.status, 200)
       await tick()
-      assert.equal(
-        engine.seenBases.at(-1).chat,
-        "https://my-proxy.internal:8443/api",
-        "引擎拿到的是写入值本身（含端口/路径，未改写）",
+      assert.deepEqual(
+        engine.seenBases[0],
+        {
+          chat: "", // 非白名单恶意 host 被清空回退默认
+          bill: "https://my-proxy.internal:8443/api", // 环境变量白名单放行
+          web: "https://www.workbuddy.cn", // 官方白名单放行
+        },
+        "仅允许官方或环境变量白名单上游透传",
       )
-      assert.equal(engine.seenBases.at(-1).bill, "", "bill 留空 → 引擎收到空串（默认上游语义不变）")
     } finally {
+      if (prevAllow === undefined) delete process.env.WB_ALLOWED_UPSTREAM_HOSTS
+      else process.env.WB_ALLOWED_UPSTREAM_HOSTS = prevAllow
       await h.stop()
     }
   })

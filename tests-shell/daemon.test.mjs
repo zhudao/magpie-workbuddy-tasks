@@ -180,7 +180,11 @@ const get = (port, path, key) => fetch(base(port) + path, { headers: key ? { aut
 const post = (port, path, body, key) =>
   fetch(base(port) + path, {
     method: "POST",
-    headers: { ...(key ? { authorization: `Bearer ${key}` } : {}), ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+    headers: {
+      "x-workbuddy-requested-with": "1",
+      ...(key ? { authorization: `Bearer ${key}` } : {}),
+      ...(body !== undefined ? { "content-type": "application/json" } : {}),
+    },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   })
 

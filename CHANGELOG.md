@@ -1,5 +1,29 @@
 # 更新日志
 
+## 0.4.9 — 2026-12-06
+
+**纵深安全加固：阻断跨站 CSRF 改写上游域名窃取 Token 与 DNS Rebinding 读走默认导出**。
+
+### 安全加固
+
+- **全局 `Host` 白名单防 DNS Rebinding（`daemon.mjs`）**：
+  - HTTP 入口最前置校验请求 `Host` 头（覆盖静态页面与全部 `/api/*` 路由）：回环绑定模式仅放行 `127.0.0.1` / `localhost` / `::1` 与显式白名单；非回环绑定（`0.0.0.0` / `::` / 局域网 IP）额外放行纯 IP 字面量（防 DNS 重绑定），并自动收录 `plugins.json` 中配置的 `dashboardUrl` / `allowedHosts`、`MAGPIE_PUBLIC_URL` 及 `WB_ALLOWED_HOSTS`。未登记的任意域名一律 `403` 拦截。
+- **全写接口 CSRF 防护与安全响应头（`daemon.mjs`、`dashboard/app.js`、`index.mjs`、`lifecycle.mjs`）**：
+  - 所有非 `GET` / `HEAD` 接口强制同源 `Origin` 校验（拒绝跨站与 `Origin: null`）、跨站 `Sec-Fetch-Site` 拦截及 `OPTIONS` 预检拒绝（不返回 `Access-Control-Allow-Origin`）。
+  - 除携带本机有效 `daemon.key` 的受信任客户端外，写接口禁止 `text/plain`、`application/x-www-form-urlencoded` 等 CORS 简单请求，必须满足 `Content-Type: application/json` 或携带自定义头 `X-WorkBuddy-Requested-With: 1`（彻底封死 `no-cors` / `<form>` / `sendBeacon` 静默触发）。
+  - 统一附加 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Cross-Origin-Resource-Policy: same-origin` 及 HTML `Content-Security-Policy`（含 `frame-ancestors 'none'`）。
+- **封死经 HTTP 改写上游域名窃取凭据（`daemon.mjs`、`engine/upstream.mjs`、`dashboard/index.html`）**：
+  - `POST /api/settings` 禁止修改 `host` 字段（直接返回 `403`）；启动读盘与透传引擎时自动清洗非白名单 `host`。
+  - `engine/upstream.mjs` 在 `callJSON()` 与 `refreshAccount()` 出口增设上游域名白名单（默认仅放行 `copilot.tencent.com`、`www.codebuddy.cn`、`www.workbuddy.cn` 的 `https:` 请求），自建反代仅允许通过启动环境变量（`WB_GROWTH_BASE` / `WB_ALLOWED_UPSTREAM_HOSTS`）配置。
+- **导出默认脱敏 + 含凭据导出迁至 `POST` + 导入强制一次性 `previewToken`（`daemon.mjs`、`dashboard/app.js`）**：
+  - `GET /api/accounts/export` 默认脱敏（不含 `accessToken` / `refreshToken`），且传入 `secrets=1` 直接 `405` 拒绝。
+  - 新增 `POST /api/accounts/export`（默认同样脱敏，仅显式 `secrets: true` 才输出明文 Token）；看板「导出并下载」同步切换为 `POST`。
+  - `POST /api/accounts/import` 预览阶段签发一次性 `previewToken`（10 分钟有效，绑定 `plugin-auth.json` 哈希），确认写盘必须提交匹配令牌，防止绕过预览直接覆盖凭据。
+
+### 自查
+
+- 全量测试 **722** 项用例（85 suites）全部通过（新增 `tests-shell/security-csrf-rebinding.test.mjs`，同步更新 `account-routes`、`serve-url`、`settings-host-propagation` 等壳层测试）及 NAS Magpie 容器实机安全验证。
+
 ## 0.4.8 — 2026-12-01
 
 **排程小时窗口面板补全全部 7 条腿并采用「常用 4 项 + 按需折叠 3 项」分层布局**（closes #16）。

@@ -136,7 +136,7 @@ describe("纯国内版口径：国际版账号彻底不出现", () => {
       assert.deepEqual(intl.accounts.map((r) => r.uid).sort(), INTL_UIDS, "显式 realm=intl 才出国际版")
       assert.ok(!JSON.stringify(await (await get(env.h.port, "/api/accounts/export")).json()).includes("intl-uid"), "默认导出绝不含国际版 uid")
 
-      const rescan = await (await post(env.h.port, "/api/accounts")).json()
+      const rescan = await (await post(env.h.port, "/api/accounts", {})).json()
       assert.equal(rescan.count, 2, "rescan count 与列表同口径（只算国内版）")
       assert.equal(rescan.eligible, 2)
       assert.ok(!JSON.stringify(rescan).includes("intl-uid"), "rescan 报告不出现国际版 uid")

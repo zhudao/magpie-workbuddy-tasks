@@ -6,7 +6,7 @@
   <meta name="robots" content="noindex">
   <!-- 静态文件版本：必须与 package.json 的 version 一致（后端测试比对四处：
        package.json / index.mjs 的 VERSION / page 页脚 / 这个 meta）。app.js 读它做版本一致性检查。 -->
-  <meta name="wb-version" content="0.4.8">
+  <meta name="wb-version" content="0.4.9">
   <title>WorkBuddy 任务 · 看板</title>
   <link rel="icon" href="logo-mark.png" type="image/png">
   <link rel="stylesheet" href="style.css">
@@ -112,8 +112,8 @@
       </div>
 
       <!-- 账号导入 / 导出（契约 §9：hub 移植口径）
-           导出：GET /api/accounts/export?secrets=1|0&uid=&download=1 —— 不带 realm 时只出国内版。
-           导入：POST /api/accounts/import 两段式 —— 预览只读不写盘；confirm:true 写
+           导出：POST /api/accounts/export（JSON body，默认脱敏，显式 secrets:true 才含 token）；GET 仅支持脱敏导出。
+           导入：POST /api/accounts/import 两段式 —— 预览只读不写盘并返回 previewToken；confirm:true + previewToken 写
            plugin-auth.json（写前自动备份）。入口由账号卡片右上角按钮控制。 -->
       <div class="io-panel" id="ioPanel" hidden>
         <div class="io-head">
@@ -375,7 +375,7 @@
               <div>
                 <p class="section-label">上游主机（生效值，只读）</p>
                 <div class="hosts" id="hostsBox"></div>
-                <p class="hint">留空 = 引擎默认；如需覆盖，向 <code>POST /api/settings</code> 提交 <code>host</code> 字段。</p>
+                <p class="hint">留空 = 引擎默认；出于安全限制，不允许经 HTTP 修改上游主机，自定义反代请通过启动环境变量（如 <code>WB_GROWTH_BASE</code>）配置。</p>
               </div>
             </div>
           </details>

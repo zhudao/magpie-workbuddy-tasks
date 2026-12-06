@@ -22,7 +22,68 @@ export const clock = {
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 };
 
-// ---- base -------------------------------------------------------------------
+// ---- base & 上游主机白名单 ---------------------------------------------------
+// 默认仅允许官方上游主机发送账号凭据（防通过配置篡改将 Bearer/Refresh Token
+// 导流到攻击者服务器）。仅进程启动环境变量（WB_GROWTH_BASE / WB_CN_CHAT_UPSTREAM /
+// WB_ALLOWED_UPSTREAM_HOSTS）可显式追加受信任的自建反代主机。
+export const OFFICIAL_UPSTREAM_HOSTS = Object.freeze([
+  "copilot.tencent.com",
+  "www.codebuddy.cn",
+  "www.workbuddy.cn",
+]);
+
+function parseEnvHosts(raw) {
+  const out = [];
+  for (const item of String(raw ?? "").split(/[\s,]+/)) {
+    const s = item.trim();
+    if (!s || s.includes("*")) continue;
+    try {
+      const u = /^https?:\/\//i.test(s) ? new URL(s) : new URL(`https://${s}`);
+      const h = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      if (h) out.push(h);
+    } catch {}
+  }
+  return out;
+}
+
+export function allowedUpstreamHosts(env = globalThis.process?.env ?? {}) {
+  const set = new Set(OFFICIAL_UPSTREAM_HOSTS);
+  for (const h of parseEnvHosts(env?.WB_ALLOWED_UPSTREAM_HOSTS)) set.add(h);
+  for (const key of ["WB_GROWTH_BASE", "WB_CN_CHAT_UPSTREAM"]) {
+    const raw = String(env?.[key] ?? "").trim();
+    if (!raw) continue;
+    try {
+      const u = new URL(raw);
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        const h = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+        if (h) set.add(h);
+      }
+    } catch {}
+  }
+  return set;
+}
+
+// isAllowedUpstreamUrl(urlStr, env?) -> boolean
+// 校验上游目标 URL：
+//   - 禁止 userinfo（user:pass@host）；
+//   - hostname 必须在官方白名单或启动环境变量显式放行的主机集合内；
+//   - 官方主机强制 https:；环境变量显式放行的反代主机允许 https: 或 http:。
+export function isAllowedUpstreamUrl(urlStr, env = globalThis.process?.env ?? {}) {
+  let u;
+  try {
+    u = new URL(String(urlStr ?? ""));
+  } catch {
+    return false;
+  }
+  if (u.username || u.password) return false;
+  const h = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!h) return false;
+  const allowed = allowedUpstreamHosts(env);
+  if (!allowed.has(h)) return false;
+  if (OFFICIAL_UPSTREAM_HOSTS.includes(h)) return u.protocol === "https:";
+  return u.protocol === "https:" || u.protocol === "http:";
+}
+
 // growthBase：默认 https://copilot.tencent.com；环境变量 WB_GROWTH_BASE /
 // WB_CN_CHAT_UPSTREAM 可覆盖（与 hub 的 wb_identity.CN_CHAT_BASE 同口径）。
 export function growthBase(env = globalThis.process?.env ?? {}) {
@@ -298,6 +359,15 @@ async function callJSONInto(acct, kind, url, init = {}, opts = {}, ctx = ctxOf(o
   const sleep = opts.sleep ?? ctx.sleep;
   const method = String(init.method || "GET").toUpperCase();
   const step = stepOf(opts, acct);
+  const env = opts.env ?? globalThis.process?.env ?? {};
+  // 真实网络请求（未注入假 fetch）或显式开启严格校验时，强制核对上游主机白名单，
+  // 绝不把账号 Bearer Token 发送到未知域名。
+  const mustCheckUpstream = opts.enforceUpstreamAllowlist === true || fetchImpl === globalThis.fetch;
+  if (mustCheckUpstream && !isAllowedUpstreamUrl(url, env)) {
+    const msg = `安全限制：拒绝向上游白名单以外的地址发送请求（${shortPath(url)}）`;
+    step("fail", `${method} ${msg}`);
+    return { ok: false, status: 0, code: -1, data: null, msg, raw: "" };
+  }
   // init.replaceHeaders === true（引擎内部专用，CONTRACT §11.1）：init.headers 原样
   // 成为整个头族（Authorization 仍由引擎注入，见 replaceInitHeaders）；其余调用
   // 走「kind 头族 + 大小写敏感合并」的老路。
@@ -473,6 +543,13 @@ async function refreshAccountInto(acct, opts = {}) {
   const step = stepOf(opts, acct);
   if (!acct?.refresh) return { ok: false, reason: "no refresh token" };
   const url = chatBase(opts) + REFRESH_PATH;
+  const env = opts.env ?? globalThis.process?.env ?? {};
+  const mustCheckUpstream = opts.enforceUpstreamAllowlist === true || fetchImpl === globalThis.fetch;
+  if (mustCheckUpstream && !isAllowedUpstreamUrl(url, env)) {
+    const reason = "安全限制：拒绝向上游白名单以外的地址发送 refresh token";
+    step("fail", reason);
+    return { ok: false, reason };
+  }
   try {
     const res = await fetchImpl(url, {
       method: "POST",

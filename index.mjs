@@ -41,7 +41,7 @@ import {
   writeControl,
 } from "./lifecycle.mjs"
 
-const VERSION = "0.4.8"
+const VERSION = "0.4.9"
 const TOOL_PREFIX = "workbuddy_tasks" // 契约 §6 的工具名前缀（magpie 还会加上插件短名前缀）
 
 // 本文件自己的目录（daemon.mjs 与它同目录）
@@ -71,6 +71,7 @@ function makeDaemonClient(getInfo, recoverInfo = null) {
       // false），带上它只为与老版本 daemon（仍设密钥门禁）平滑共存。
       headers: {
         ...(info.key ? { authorization: `Bearer ${info.key}` } : {}),
+        "x-workbuddy-requested-with": "1",
         ...(body !== undefined ? { "content-type": "application/json" } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,

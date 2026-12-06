@@ -563,20 +563,22 @@ POST /api/stop                  -> {job:Job}                                  //
 POST /api/task/claim            body {uid, code} -> {ok, credit, energy, reason}
 POST /api/task/accept           body {uid, codes[]} -> AcceptResult
 POST /api/checkin               body {uids?:string[]} -> CheckinResult[]     // 仅手动，社区插件负责自动签到
-POST /api/settings              body 部分 settings -> 新的 settings（写 state/settings.json）
+POST /api/settings              body 部分 settings -> 新的 settings（写 state/settings.json；安全限制：禁止修改 host 字段，返回 403）
 POST /api/accounts              -> 重新读 plugin-auth.json -> {count, eligible, added[], removed[]}
                                     // 纯国内版口径：count = provider==="workbuddy" 的条目
                                     // （含 API key，不参与任务；国际版不计入、不出现）；
                                     // eligible = 可参与任务的 OAuth 账号数（engine.store.eligibleAccounts 口径）
-GET  /api/accounts/export?realm=cn|intl&secrets=0|1&uid=a,b&download=1
+GET  /api/accounts/export?realm=cn|intl&uid=a,b&download=1
+                                    -> {format:"workbuddy-accounts",version:1,
+                                        exportedAt:"YYYY-MM-DD HH:MM:SS",count,accounts:[脱敏行]}
+                                    // GET 永远脱敏（传 secrets=1 返回 405）；含凭据导出走 POST
+POST /api/accounts/export       body {realm?:"cn"|"intl", secrets?:bool, uids?:string[], download?:bool}
                                     -> {format:"workbuddy-accounts",version:1,
                                         exportedAt:"YYYY-MM-DD HH:MM:SS",count,accounts:[hub 形状行]}
-                                    // hub /accounts/export（wb_proxy.py:19314）移植；语义/文件名/404
-                                    // 规则与脱敏行为见 §9；纯国内版口径：不带 realm 只出 cn，
-                                    // 显式 realm=intl 才出国际版（逃生口，UI 不提供）；
-                                    // secrets 缺省/secrets=1 含 token 真值，secrets=0 脱敏
+                                    // 默认脱敏（secrets=false）；显式 secrets:true 才含 token 真值；
+                                    // 纯国内版口径：默认只出 cn，显式 realm="intl" 才出国际版
 POST /api/accounts/import       -> 预览/确认两段式（body 形状、响应形状、错误码见 §9）；
-                                    // 预览与确认都不需要密钥（免密钥口径）
+                                    // 预览签发一次性 previewToken，confirm:true 必须提交匹配令牌
 POST /api/account/toggle        body {uid, tasksEnabled:bool} -> account 行（同 /api/state 的 accounts[] 元素）
                                     // 「参与任务」开关（hub 的 task_active）：写 state/accounts.json 并回读；
                                     // 400 缺 uid / tasksEnabled 非布尔，404 账号不存在；
@@ -1065,10 +1067,11 @@ WorkBuddy 账号在机器之间以一份自描述 JSON 迁移（hub `wb_accounts
 一律不导入（rejects，reason「只同步国内版 workbuddy，国际版账号不导入」）；**导入直接写 magpie 的
 `plugin-auth.json`，绝不建第二份私有账号库**（同账号两条 token 血统会在 refresh 轮换时互相踢下线）。
 
-### 9.1 导出（`GET /api/accounts/export`）
+### 9.1 导出（`GET` / `POST /api/accounts/export`）
 
 ```
-GET /api/accounts/export?realm=cn|intl&secrets=0|1&uid=a,b&download=1
+GET  /api/accounts/export?realm=cn|intl&uid=a,b&download=1
+POST /api/accounts/export  body {realm?:"cn"|"intl", secrets?:bool, uids?:string[], download?:bool}
   -> {format:"workbuddy-accounts", version:1, exportedAt:"YYYY-MM-DD HH:MM:SS",
       count:N, accounts:[hub 形状行]}
 ```
@@ -1078,8 +1081,8 @@ GET /api/accounts/export?realm=cn|intl&secrets=0|1&uid=a,b&download=1
   备份场景留的**逃生口**（UI 不提供此入口，只存在于 API 层，导出的文档可再回灌本插件的导入）。
   `uid` 逗号分隔可重复（不在所选 realm 范围内的 uid → `404 {error:"no such account: …"}`，默认
   范围里的国际版 uid 同样 404）、`download=1` 走 `Content-Disposition: attachment`（文件名规则同 hub，
-  见下）、`secrets=0|false|no` 按 hub 行为**删除 accessToken/refreshToken 两键**（其余字段保留）。
-- **secrets 缺省 = 1（含 token）**；`secrets=0` 脱敏。免密钥口径下两种取值都不需要密钥（§3）。
+  见下）。
+- **安全默认脱敏**：`GET /api/accounts/export` 永远脱敏（传 `secrets=1` 直接 `405` 拒绝）；`POST /api/accounts/export` 缺省同样脱敏，仅显式传 `secrets: true` 才输出 `accessToken` / `refreshToken`（受 `Host` / `Origin` / 自定义头 CSRF 保护）。
 - 文件名（hub :19347-19353 + `_download` :18706 净化）：单 uid →
   `workbuddy-accounts-<uid 前 8 位><YYYYMMDD-HHMMSS>.json`；多 uid/无 uid →
   `workbuddy-accounts-[<realm>-]<YYYYMMDD-HHMMSS>.json`；`[^A-Za-z0-9._-]`→`_`，截 120。
@@ -1117,17 +1120,16 @@ body = 账号数据本体（**四种形态**，hub `_coerce_account_rows` wb_acc
 cockpit snake_case 行 `access_token/expires_at(毫秒)` 也认）或 `{"blob":<同上>,"confirm":bool}`。
 
 - **预览（默认，绝不写盘）**：
-  `{wrote:false, note:"预览未写入任何文件", preview:{adds:[{uid,nickname,key}],
+  `{wrote:false, previewToken:"…", note:"预览未写入任何文件", preview:{adds:[{uid,nickname,key}],
   updates:[{uid,nickname,key,fromExpires,toExpires,reason}], skips:[{uid,nickname,reason}],
   rejects:[{index,reason,inputHint}], totals:{adds,updates,skips,rejects}}}`
   （index 从 1 起，hub 口径；`inputHint` 只含身份字段/字段名清单，**绝不含 token**）
-- **确认（`confirm:true`，免密钥口径下无需任何密钥）**：
+- **确认（`confirm:true` + `previewToken`）**：
   `{wrote:true, added:[…], updated:[…], skipped:[…], backedUpTo:"plugin-auth.json.bak-hubimport-<stamp>",
   needReload:true, reloadHint:"在 magpie「插件管理」里把 WorkBuddy 关掉再打开，新账号才会被 magpie 认到"}`
 - **错误**：文档读不出可导入账号 → `400`；`plugin-auth.json` 解析失败 → `409` 拒写（连预览也拒：
-  智能合并没有可靠的「现有」可用）；**预览后文件已变（竞态）→ `409 {needRepreview:true}`**；
-  落盘本身失败 → `500`。确认时若本进程里没有预览缓存，按当前文件现场计划后直接执行
-  （纯函数同规则 ⇒ 同输入同结论；竞态守卫针对「预览过但文件已变」）。
+  智能合并没有可靠的「现有」可用）；**未先预览 / `previewToken` 缺失或过期 / 预览后文件已变（竞态）→ `409 {needRepreview:true}`**；
+  落盘本身失败 → `500`（不再允许跳过预览直接写盘）。
 
 **智能合并**（uid 已存在时，provider `workbuddy` 条目；顺序即优先级）：
 1. 导入项无 `refresh` 而现有有 → `skip`（「写进去会削弱续期能力」）；
