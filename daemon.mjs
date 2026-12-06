@@ -79,9 +79,9 @@ import { beijingDateKey, beijingHour, DEFAULT_GAP_MS, MIN_UPSTREAM_GAP_MS } from
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const VERSION = (() => {
   try {
-    return String(JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8")).version || "0.4.8")
+    return String(JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8")).version || "0.4.9")
   } catch {
-    return "0.4.8"
+    return "0.4.9"
   }
 })()
 
@@ -251,8 +251,9 @@ const API_ROUTE_AUTH = [
   { method: "GET", re: /^\/api\/jobs\/[A-Za-z0-9_-]+$/, path: "/api/jobs/job-1", note: "job 查询" },
   { method: "GET", re: /^\/api\/events$/, path: "/api/events", note: "SSE 实时事件" },
   { method: "POST", re: /^\/api\/accounts$/, path: "/api/accounts", note: "重扫本地账号文件，无副作用" },
-  { method: "GET", re: /^\/api\/accounts\/export$/, path: "/api/accounts/export", note: "账号导出（secrets=1 含 token）" },
-  { method: "POST", re: /^\/api\/accounts\/import$/, path: "/api/accounts/import", note: "账号导入（confirm=true 写盘）" },
+  { method: "GET", re: /^\/api\/accounts\/export$/, path: "/api/accounts/export", note: "账号导出（仅脱敏，不含 token）" },
+  { method: "POST", re: /^\/api\/accounts\/export$/, path: "/api/accounts/export", note: "账号导出（默认脱敏，显式 secrets:true 才含 token）" },
+  { method: "POST", re: /^\/api\/accounts\/import$/, path: "/api/accounts/import", note: "账号导入（confirm=true 写盘，需 previewToken）" },
   { method: "POST", re: /^\/api\/run$/, path: "/api/run", note: "启动批量任务" },
   { method: "POST", re: /^\/api\/stop$/, path: "/api/stop", note: "停止当前任务" },
   { method: "POST", re: /^\/api\/task\/claim$/, path: "/api/task/claim", note: "单任务领奖" },
@@ -271,9 +272,175 @@ export { API_ROUTE_AUTH }
 
 const TRUTHY = ["1", "true", "yes"]
 const isTruthyParam = (v) => TRUTHY.includes(String(v ?? "").trim().toLowerCase())
-// secrets=0/false/no = 脱敏导出（删 token 两键）；缺省/1/true/其他值 = 含凭据真值导出。
-// 这只是导出的脱敏开关（展示层口径），与鉴权无关 —— 免密钥口径下任何取值都放行。
-const isSecretsFree = (v) => ["0", "false", "no"].includes(String(v ?? "").trim().toLowerCase())
+
+// ---- HTTP 安全防线（防 CSRF / DNS Rebinding / 上游凭据劫持） -----------------
+// 免手填密钥口径不变：打开看板不需要复制密码，但浏览器跨站页面绝不能静默触发写接口，
+// DNS Rebinding 也绝不能伪造 Host 读走账号导出。
+export const CSRF_HEADER = "x-workbuddy-requested-with"
+const OFFICIAL_UPSTREAM_HOSTS = Object.freeze(["copilot.tencent.com", "www.codebuddy.cn", "www.workbuddy.cn"])
+const IMPORT_PREVIEW_TTL_MS = 10 * 60 * 1000
+
+const SECURITY_HEADERS = Object.freeze({
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Cross-Origin-Resource-Policy": "same-origin",
+})
+
+const HTML_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+
+export function isLoopbackHostname(h) {
+  const s = String(h ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "")
+  return s === "127.0.0.1" || s === "localhost" || s === "::1"
+}
+
+// 解析 Host 头为 {hostname, port, raw}（全小写；IPv6 去方括号）。
+// 拒绝：缺失、数组（重复 Host 头）、超长、空白/控制字符、/ @ ? #、0.0.0.0、::、*、非法端口。
+export function parseRequestHost(raw) {
+  if (typeof raw !== "string") return null
+  const s = raw.trim()
+  if (!s || s.length > 255 || !/^[\w.\-\[\]:]+$/.test(s)) return null
+  let hostPart = s
+  let portPart = null
+  if (s.startsWith("[")) {
+    const close = s.indexOf("]")
+    if (close < 0) return null
+    hostPart = s.slice(1, close)
+    const rest = s.slice(close + 1)
+    if (rest && !rest.startsWith(":")) return null
+    portPart = rest ? rest.slice(1) : null
+    if (!net.isIPv6(hostPart)) return null
+  } else {
+    const i = s.indexOf(":")
+    if (i >= 0) {
+      hostPart = s.slice(0, i)
+      portPart = s.slice(i + 1)
+      if (portPart.includes(":")) return null
+    }
+  }
+  if (!hostPart || hostPart.length > 253) return null
+  let port = null
+  if (portPart != null) {
+    if (!/^\d{1,5}$/.test(portPart) || /^0\d/.test(portPart)) return null
+    const n = Number(portPart)
+    if (!(n >= 1 && n <= 65535)) return null
+    port = n
+  }
+  const hostname = hostPart.toLowerCase()
+  if (hostname === "0.0.0.0" || hostname === "::" || hostname.includes("*")) return null
+  return { hostname, port, raw: s.toLowerCase() }
+}
+
+// 提取精确允许的主机名集合（支持逗号/空白分隔的 hostname 或 http(s):// URL；拒绝含 * 的通配符）。
+export function parseAllowedHosts(input) {
+  const out = new Set()
+  const items = Array.isArray(input) ? input : String(input ?? "").split(/[\s,]+/)
+  for (const item of items) {
+    const s = String(item ?? "").trim()
+    if (!s || s.includes("*")) continue
+    try {
+      const u = /^https?:\/\//i.test(s) ? new URL(s) : new URL(`http://${s}`)
+      const h = u.hostname.replace(/^\[|\]$/g, "").toLowerCase()
+      if (h && h !== "0.0.0.0" && h !== "::") out.add(h)
+    } catch {}
+  }
+  return out
+}
+
+// 全局 Host 白名单校验（防 DNS Rebinding）：
+//   - 始终放行回环主机（127.0.0.1 / localhost / ::1）；
+//   - 放行显式白名单主机（WB_ALLOWED_HOSTS / MAGPIE_PUBLIC_URL / plugins.json dashboardUrl）；
+//   - 非回环绑定（如 0.0.0.0 / :: / 局域网网卡 IP）额外放行纯 IPv4/IPv6 字面量（纯 IP 无法 DNS Rebinding）；
+//   - 其余任意未登记域名（如 evil.com）一律拒绝返回 false。
+export function isAllowedRequestHost(rawHost, { bindHost = "127.0.0.1", allowedHosts = [] } = {}) {
+  const parsed = parseRequestHost(rawHost)
+  if (!parsed) return false
+  if (isLoopbackHostname(parsed.hostname)) return true
+  const allowSet = allowedHosts instanceof Set ? allowedHosts : parseAllowedHosts(allowedHosts)
+  if (allowSet.has(parsed.hostname)) return true
+  if (!isLoopbackHostname(bindHost) && net.isIP(parsed.hostname) !== 0) return true
+  return false
+}
+
+// Origin 与 Host 同源校验：
+//   - 无 Origin 头（CLI / Node fetch / curl）返回 true；
+//   - Origin: null（沙箱 iframe / file:// / data:）或非法协议返回 false；
+//   - Origin 的 hostname 与有效端口必须与 Host 完全一致。
+export function isSafeOrigin(originHeader, hostHeader) {
+  if (originHeader === undefined || originHeader === null || originHeader === "") return true
+  if (typeof originHeader !== "string") return false
+  const raw = originHeader.trim()
+  if (!raw || raw.toLowerCase() === "null") return false
+  let u
+  try {
+    u = new URL(raw)
+  } catch {
+    return false
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return false
+  const host = parseRequestHost(hostHeader)
+  if (!host) return false
+  const originHost = u.hostname.replace(/^\[|\]$/g, "").toLowerCase()
+  if (originHost !== host.hostname) return false
+  const defaultPort = u.protocol === "https:" ? 443 : 80
+  const originPort = u.port ? Number(u.port) : defaultPort
+  const reqPort = host.port ?? defaultPort
+  return originPort === reqPort
+}
+
+// 上游 base 白名单（与 engine/upstream.mjs 同口径，daemon 侧独立兜底防引擎缺文件降级留缝）
+export function isAllowedUpstreamBase(raw, env = process.env) {
+  const s = String(raw ?? "").trim()
+  if (!s) return true // 空串 = 用引擎默认
+  let u
+  try {
+    u = new URL(s)
+  } catch {
+    return false
+  }
+  if (u.username || u.password) return false
+  const h = u.hostname.replace(/^\[|\]$/g, "").toLowerCase()
+  if (!h) return false
+  if (OFFICIAL_UPSTREAM_HOSTS.includes(h)) return u.protocol === "https:"
+  const extra = parseAllowedHosts(env?.WB_ALLOWED_UPSTREAM_HOSTS)
+  for (const k of ["WB_GROWTH_BASE", "WB_CN_CHAT_UPSTREAM"]) {
+    const v = String(env?.[k] ?? "").trim()
+    if (!v) continue
+    try {
+      const eu = new URL(v)
+      if (eu.protocol === "http:" || eu.protocol === "https:") {
+        extra.add(eu.hostname.replace(/^\[|\]$/g, "").toLowerCase())
+      }
+    } catch {}
+  }
+  return extra.has(h) && (u.protocol === "https:" || u.protocol === "http:")
+}
+
+function sanitizeHostMap(rawHost, env = process.env, onReject = null) {
+  const out = { chat: "", bill: "", web: "" }
+  const src = rawHost && typeof rawHost === "object" ? rawHost : {}
+  for (const k of ["chat", "bill", "web"]) {
+    const v = typeof src[k] === "string" ? src[k].trim().replace(/\/+$/, "") : ""
+    if (!v) continue
+    if (isAllowedUpstreamBase(v, env)) out[k] = v
+    else if (typeof onReject === "function") onReject(k, v)
+  }
+  return out
+}
+
+function isJsonContentType(raw) {
+  if (typeof raw !== "string") return false
+  const main = raw.split(";")[0].trim().toLowerCase()
+  return main === "application/json"
+}
+
+function hasRequestBodyHint(req) {
+  const cl = req.headers?.["content-length"]
+  if (cl !== undefined && Number(cl) > 0) return true
+  if (req.headers?.["transfer-encoding"]) return true
+  return false
+}
 
 // routeNeedsKey(method, pathname, cond) -> boolean（导出供测试）
 // 单一真相：恒为 false —— 用户明确要求免密钥（局域网自建工具，鉴权由网络边界
@@ -758,7 +925,9 @@ export async function startDaemon(opts = {}) {
   // 缺的键补默认（默认值全空 = 默认不排；用户 settings.json 里显式写空的腿保持空，
   // 不会被默认值复活）。
   settings.hours = normalizeScheduleHours({ ...DEFAULT_SETTINGS.hours, ...(settings.hours ?? {}) })
-  settings.host = { ...DEFAULT_SETTINGS.host, ...(settings.host ?? {}) }
+  settings.host = sanitizeHostMap(settings.host, process.env, (k, v) => {
+    log(`[security] 忽略 settings.json 中非白名单上游 host.${k}（已回退默认上游）`)
+  })
 
   // upstreamGapMs() -> 实际生效的「单次上游调用间距」（铁律 4 红线的唯一收敛读法）。
   // daemon 里任何把 settings.gapMs 交给 spacer / engineOpts / runnerCtx 的路径都
@@ -1245,9 +1414,9 @@ export async function startDaemon(opts = {}) {
     // 铁律 4：全局节流器（上面创建的唯一实例）—— job 腿与 token 刷新的每一次
     // 上游调用都经它排队对齐，与快照刷新/手动操作共用同一份「上次放行时刻」。
     ...(upstreamSpacer ? { spacer: upstreamSpacer } : {}),
-    // 看板的 host 覆盖（settings.host）透传给引擎 —— 空串 = 用 engine/upstream 默认
+    // 上游 host 覆盖仅透传经白名单净化的地址（禁止把凭据导向未知域名）
     get bases() {
-      return { chat: settings.host.chat || "", bill: settings.host.bill || "", web: settings.host.web || "" }
+      return sanitizeHostMap(settings.host, process.env)
     },
     env: { WB_CONFIG_DIR: cfgDir, WB_STATE_DIR: stateDir },
     log: (...a) => log(...a.map(scrub)),
@@ -1441,7 +1610,7 @@ export async function startDaemon(opts = {}) {
       // 等全部路径的「单次上游调用间距」都不会低于红线下限。
       gap: upstreamGapMs(),
       ...(upstreamSpacer ? { spacer: upstreamSpacer } : {}),
-      bases: { chat: settings.host.chat || "", bill: settings.host.bill || "", web: settings.host.web || "" },
+      bases: sanitizeHostMap(settings.host, process.env),
       env: { WB_CONFIG_DIR: cfgDir, WB_STATE_DIR: stateDir },
       // 传入账号时附带小程序锁回调（需求 2）：手动 /api/task/accept、
       // /api/task/claim 与快照刷新同样记录锁与领奖，保证 mp-locks.json 与批量
@@ -3052,11 +3221,53 @@ export async function startDaemon(opts = {}) {
         return fb
       }
     }
+    const clean = sanitizeHostMap(settings.host, process.env)
     return {
-      chat: settings.host.chat || safe(up?.growthBase, "https://copilot.tencent.com"),
-      bill: settings.host.bill || safe(up?.billBase, "https://www.codebuddy.cn"),
-      web: settings.host.web || safe(up?.webBase, "https://www.workbuddy.cn"),
+      chat: clean.chat || safe(up?.growthBase, "https://copilot.tencent.com"),
+      bill: clean.bill || safe(up?.billBase, "https://www.codebuddy.cn"),
+      web: clean.web || safe(up?.webBase, "https://www.workbuddy.cn"),
     }
+  }
+
+  // 从 plugins.json 提取本插件选项里配置的 dashboardUrl / allowedHosts，自动加入 Host 白名单
+  let pluginAllowedHosts = new Set()
+  function readPluginAllowedHosts() {
+    const next = new Set()
+    try {
+      const file = join(cfgDir, "plugins.json")
+      if (!existsSync(file)) return next
+      const raw = readJson(file, null)
+      if (!raw || !Array.isArray(raw.plugins)) return next
+      const mine = raw.plugins.filter((x) => String(x?.spec ?? "").includes(PLUGIN_NAME))
+      for (const entry of mine) {
+        const o = entry?.options
+        if (!o || typeof o !== "object") continue
+        for (const h of parseAllowedHosts(o.dashboardUrl)) next.add(h)
+        for (const h of parseAllowedHosts(o.allowedHosts)) next.add(h)
+      }
+    } catch {}
+    return next
+  }
+  pluginAllowedHosts = readPluginAllowedHosts()
+
+  function currentAllowedHosts() {
+    const set = new Set(pluginAllowedHosts)
+    for (const h of parseAllowedHosts(opts.allowedHosts)) set.add(h)
+    for (const h of parseAllowedHosts(process.env.WB_ALLOWED_HOSTS)) set.add(h)
+    const pub = publicServeHost(process.env.MAGPIE_PUBLIC_URL)
+    if (pub) set.add(pub)
+    return set
+  }
+
+  function hasValidDaemonKey(req) {
+    if (!key) return false
+    const auth = String(req.headers?.authorization ?? "")
+    const m = /^Bearer\s+(.+)$/i.exec(auth.trim())
+    if (!m) return false
+    const a = Buffer.from(m[1])
+    const b = Buffer.from(String(key))
+    if (a.length !== b.length) return false
+    return crypto.timingSafeEqual(a, b)
   }
 
   // ---- HTTP ---------------------------------------------------------------
@@ -3078,6 +3289,7 @@ export async function startDaemon(opts = {}) {
   function json(res, status, body) {
     const text = JSON.stringify(body)
     res.writeHead(status, {
+      ...SECURITY_HEADERS,
       "Content-Type": "application/json; charset=utf-8",
       "Content-Length": Buffer.byteLength(text),
       "Cache-Control": "no-store",
@@ -3154,11 +3366,14 @@ export async function startDaemon(opts = {}) {
     }
     if (existsSync(full) && statSync(full).isFile()) {
       const body = readFileSync(full)
+      const ext = extname(full).toLowerCase()
       // no-store 与 json() 同一口径：看板静态文件（app.js/style.css）改一版就要让
       // 「普通重载」拿到新版，绝不允许浏览器拿旧 JS 冒充新版（取舍见 json() 上方注释；
       // 同理刻意不发 ETag/Last-Modified，不与 no-store 混用条件请求）。
       res.writeHead(200, {
-        "Content-Type": MIME[extname(full).toLowerCase()] ?? "application/octet-stream",
+        ...SECURITY_HEADERS,
+        ...(ext === ".html" ? { "Content-Security-Policy": HTML_CSP } : {}),
+        "Content-Type": MIME[ext] ?? "application/octet-stream",
         "Content-Length": body.length,
         "Cache-Control": "no-store",
       })
@@ -3167,7 +3382,13 @@ export async function startDaemon(opts = {}) {
     }
     if (pathname === "/" || pathname === "/index.html") {
       const body = Buffer.from(fallbackPage())
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": body.length, "Cache-Control": "no-store" })
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        "Content-Security-Policy": HTML_CSP,
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": body.length,
+        "Cache-Control": "no-store",
+      })
       res.end(body)
       return
     }
@@ -3201,7 +3422,7 @@ export async function startDaemon(opts = {}) {
   // 确认: {wrote:true, added,updated,skipped,backedUpTo,needReload:true,reloadHint}
   // 错误: 无可导入账号→400；auth 解析失败→409 拒写；预览后文件已变→409 重新预览。
   // 零凭据外泄：响应与日志只有 uid/昵称/key 与计数，绝不出现 token。
-  let lastImportPreview = null // {hash, at} —— 竞态守卫的依据（内存态，重启即失效）
+  let lastImportPreview = null // {token, hash, at} —— 两段式确认与竞态守卫（内存态，重启即失效）
 
   function sha256Hex(text) {
     return crypto.createHash("sha256").update(text).digest("hex")
@@ -3242,15 +3463,28 @@ export async function startDaemon(opts = {}) {
     const plan = planImport(coerced.rows, existingData, { now })
 
     if (!confirm) {
-      lastImportPreview = { hash, at: now() }
-      json(res, 200, { wrote: false, note: "预览未写入任何文件", preview: planView(plan) })
+      const previewToken = crypto.randomBytes(16).toString("hex")
+      lastImportPreview = { token: previewToken, hash, at: now() }
+      json(res, 200, { wrote: false, previewToken, note: "预览未写入任何文件", preview: planView(plan) })
       return
     }
 
-    // ---- 确认分支（已过密钥门禁）----
-    if (lastImportPreview && lastImportPreview.hash !== hash) {
+    // ---- 确认分支：强制先走预览拿到一次性 previewToken，且 plugin-auth.json 未变化 ----
+    const reqPreviewToken =
+      (body && typeof body === "object" && typeof body.previewToken === "string" ? body.previewToken.trim() : "") ||
+      String(u.searchParams.get("previewToken") ?? "").trim()
+    const previewExpired = !lastImportPreview || now() - lastImportPreview.at > IMPORT_PREVIEW_TTL_MS
+    if (!lastImportPreview || previewExpired || !reqPreviewToken || reqPreviewToken !== lastImportPreview.token) {
+      json(res, 409, {
+        error: "请先执行导入预览再确认写入（预览令牌缺失、不匹配或已过期）",
+        needRepreview: true,
+      })
+      return
+    }
+    if (lastImportPreview.hash !== hash) {
       // 用户确认的是「预览时看到的那份文件」；文件已变（magpie 可能刚刷新过 token）
       // 就绝不能按旧印象写，要求重新预览
+      lastImportPreview = null
       json(res, 409, {
         error: "plugin-auth.json 在预览后发生了变化（magpie 可能刷新过 token），为防覆盖请重新预览后再确认",
         needRepreview: true,
@@ -3296,6 +3530,7 @@ export async function startDaemon(opts = {}) {
       }
     }
     saveHubImports()
+    lastImportPreview = null // 一次性令牌：确认写入后立即消费
     broadcast({ kind: "accounts", event: "import", added: plan.totals.adds, updated: plan.totals.updates })
     log(`[import] 确认写入：新增 ${plan.totals.adds}、更新 ${plan.totals.updates}、跳过 ${plan.totals.skips}、拒绝 ${plan.totals.rejects}（备份 ${r.backedUpTo ?? "无"}）`)
     json(res, 200, {
@@ -3311,6 +3546,51 @@ export async function startDaemon(opts = {}) {
 
   async function handleApi(req, res, u) {
     const p = u.pathname
+    const method = String(req.method || "GET").toUpperCase()
+    const isWrite = method !== "GET" && method !== "HEAD"
+
+    // 1. Origin 同源校验（存在 Origin 头即必须与当前 Host 严格同源，拒绝 null 与跨站站点）
+    if (!isSafeOrigin(req.headers?.origin, req.headers?.host)) {
+      json(res, 403, { error: "拒绝跨源请求（Origin 与当前站点不匹配）" })
+      return
+    }
+
+    // 2. Sec-Fetch-Site 校验（拦截跨站写操作与账号导出）
+    const fetchSite = String(req.headers?.["sec-fetch-site"] ?? "").trim().toLowerCase()
+    if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+      if (isWrite || p === "/api/accounts/export") {
+        json(res, 403, { error: "拒绝跨站请求（Sec-Fetch-Site 不允许）" })
+        return
+      }
+    }
+
+    // 3. 写操作强制非简单请求守卫（彻底封死 no-cors / text/plain / <form> / sendBeacon CSRF）：
+    //    携带有效本机 daemon.key 的受信任客户端（index.mjs / lifecycle.mjs）可直接放行；
+    //    其余请求必须满足 CORS 非简单请求证明（两者至少其一，且若携带 Content-Type 必须为 application/json）：
+    //      - Content-Type 主类型为 application/json（浏览器跨站发此头必定触发 OPTIONS 预检，no-cors 会静默剥离）；或
+    //      - 携带自定义头 X-WorkBuddy-Requested-With（保护无请求体的空 POST 如 /api/shutdown、/api/stop）。
+    if (isWrite) {
+      const trustedKey = hasValidDaemonKey(req)
+      if (!trustedKey) {
+        const ct = req.headers?.["content-type"]
+        const hasJsonCt = isJsonContentType(ct)
+        const hasMarker = Boolean(String(req.headers?.[CSRF_HEADER] ?? "").trim())
+        if (ct !== undefined && !hasJsonCt) {
+          json(res, 415, { error: "写接口仅接受 Content-Type: application/json" })
+          return
+        }
+        if (hasRequestBodyHint(req) && !hasJsonCt) {
+          json(res, 415, { error: "带请求体的写接口必须设置 Content-Type: application/json" })
+          return
+        }
+        if (!hasJsonCt && !hasMarker) {
+          json(res, 403, {
+            error: "写接口必须携带 Content-Type: application/json 或 X-WorkBuddy-Requested-With 请求头",
+          })
+          return
+        }
+      }
+    }
 
     if (p === "/api/hello") {
       // pid（2026-11 生产缺陷修复）：探测方拿它做「身份校验」——B6 写前复查必须
@@ -3333,6 +3613,7 @@ export async function startDaemon(opts = {}) {
       // SSE 是全站 no-store 口径的唯一例外：流式响应必须用 no-cache（允许经手但不落副本），
       // 部分代理/中间层会把 no-store 的长连接直接断流；这里不走 json()，头自行写全。
       res.writeHead(200, {
+        ...SECURITY_HEADERS,
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache",
         Connection: "keep-alive",
@@ -3589,6 +3870,14 @@ export async function startDaemon(opts = {}) {
         json(res, 400, { error: `请求体不是合法 JSON：${shortErr(e)}` })
         return
       }
+      // 安全限制：禁止通过 HTTP /api/settings 修改上游 host（防止把账号 Bearer/Refresh Token
+      // 重定向到攻击者服务器并污染 plugin-auth.json）。自定义反代只能通过启动环境变量配置。
+      if (body.host !== undefined) {
+        json(res, 403, {
+          error: "安全限制：不允许通过 HTTP 接口修改上游域名（host），请通过启动环境变量（如 WB_GROWTH_BASE）配置",
+        })
+        return
+      }
       const wasRelayActive = settings.scheduler && settings.travelRelay
       if (typeof body.scheduler === "boolean") settings.scheduler = body.scheduler
       if (typeof body.claim === "boolean") settings.claim = body.claim
@@ -3613,11 +3902,6 @@ export async function startDaemon(opts = {}) {
           if (Array.isArray(body.hours[leg])) merged[leg] = body.hours[leg]
         }
         settings.hours = normalizeScheduleHours(merged)
-      }
-      if (body.host && typeof body.host === "object") {
-        for (const k of ["chat", "bill", "web"]) {
-          if (typeof body.host[k] === "string") settings.host[k] = body.host[k].trim()
-        }
       }
       saveSettings()
       if (opts.noTimers !== true && settings.scheduler && settings.travelRelay && !wasRelayActive) {
@@ -3655,20 +3939,7 @@ export async function startDaemon(opts = {}) {
       return
     }
 
-    if (p === "/api/accounts/export" && req.method === "GET") {
-      // hub /accounts/export（wb_proxy.py:19314）的移植：realm/secrets/uid/download。
-      // 纯国内版口径：不带 realm（或任何非 intl 值）只导出国内版；显式 realm=intl
-      // 才导出国际版 —— 这是给 hub 备份场景留的逃生口（UI 不提供，契约 §9）。
-      // secrets=0/false/no = 脱敏（删 token 两键）；缺省/secrets=1 = 含 access/refresh
-      // 的真值导出。导出文件本身必须真值，否则回灌无效；打码只属于界面展示层。
-      const realmParam = u.searchParams.get("realm")
-      const realm = realmParam === "intl" ? "intl" : "cn"
-      const includeSecrets = !isSecretsFree(u.searchParams.get("secrets"))
-      const uids = u.searchParams
-        .getAll("uid")
-        .flatMap((s) => String(s).split(","))
-        .map((s) => s.trim())
-        .filter(Boolean)
+    function sendAccountsExport({ realm, includeSecrets, uids, download }) {
       const accts = realm === "intl" ? loadAccountsAll() : loadAccountsCn()
       if (uids.length) {
         const known = new Set(accts.map((a) => a.uid))
@@ -3680,11 +3951,12 @@ export async function startDaemon(opts = {}) {
       }
       const doc = buildExportDocument(accts, { realm, includeSecrets, uids: uids.length ? uids : null, now: now() })
       log(`[export] realm=${realm} secrets=${includeSecrets ? 1 : 0} uids=${uids.length} count=${doc.count}`)
-      if (isTruthyParam(u.searchParams.get("download"))) {
+      if (download) {
         // hub _download()：attachment + 净化文件名 + no-store
         const name = exportFileName({ uids, realm, now: now() })
         const text = JSON.stringify(doc, null, 2)
         res.writeHead(200, {
+          ...SECURITY_HEADERS,
           "Content-Type": "application/json; charset=utf-8",
           "Content-Length": Buffer.byteLength(text),
           "Content-Disposition": `attachment; filename="${name}"`,
@@ -3694,6 +3966,55 @@ export async function startDaemon(opts = {}) {
         return
       }
       json(res, 200, doc)
+    }
+
+    if (p === "/api/accounts/export" && req.method === "GET") {
+      // 安全默认：GET /api/accounts/export 仅支持脱敏导出（默认不含 access/refresh token）；
+      // 请求含凭据导出（secrets=1/true）必须改走 POST /api/accounts/export（受完整 CSRF 头保护）。
+      if (isTruthyParam(u.searchParams.get("secrets"))) {
+        json(res, 405, {
+          error: "安全限制：含凭据导出必须使用 POST /api/accounts/export（JSON 请求体），GET 仅支持脱敏导出",
+        })
+        return
+      }
+      const realm = u.searchParams.get("realm") === "intl" ? "intl" : "cn"
+      const uids = u.searchParams
+        .getAll("uid")
+        .flatMap((s) => String(s).split(","))
+        .map((s) => s.trim())
+        .filter(Boolean)
+      sendAccountsExport({
+        realm,
+        includeSecrets: false,
+        uids,
+        download: isTruthyParam(u.searchParams.get("download")),
+      })
+      return
+    }
+
+    if (p === "/api/accounts/export" && req.method === "POST") {
+      let body
+      try {
+        body = await readBody(req)
+      } catch (e) {
+        json(res, 400, { error: `请求体不是合法 JSON：${shortErr(e)}` })
+        return
+      }
+      const realm = body?.realm === "intl" ? "intl" : "cn"
+      // 默认脱敏：仅显式 secrets: true（或 "1"/"true"）才包含 accessToken / refreshToken
+      const includeSecrets = body?.secrets === true || isTruthyParam(body?.secrets)
+      const rawUids = Array.isArray(body?.uids)
+        ? body.uids
+        : Array.isArray(body?.uid)
+          ? body.uid
+          : typeof body?.uid === "string"
+            ? body.uid.split(",")
+            : typeof body?.uids === "string"
+              ? body.uids.split(",")
+              : []
+      const uids = rawUids.map((s) => String(s ?? "").trim()).filter(Boolean)
+      const download = body?.download === true || isTruthyParam(body?.download)
+      sendAccountsExport({ realm, includeSecrets, uids, download })
       return
     }
 
@@ -3794,6 +4115,18 @@ export async function startDaemon(opts = {}) {
   }
 
   const handler = async (req, res) => {
+    // 0. 全局 Host 白名单校验（防 DNS Rebinding）：覆盖静态页与全部 /api/* 路由
+    if (!isAllowedRequestHost(req.headers?.host, { bindHost: host, allowedHosts: currentAllowedHosts() })) {
+      json(res, 403, {
+        error: "拒绝非白名单 Host 请求（防 DNS Rebinding）：若通过反代域名访问，请将该域名加入插件选项 dashboardUrl 或环境变量 WB_ALLOWED_HOSTS",
+      })
+      return
+    }
+    // 显式拒绝 CORS 预检（永不返回 Access-Control-Allow-Origin）
+    if (req.method === "OPTIONS") {
+      json(res, 403, { error: "不支持跨源预检请求" })
+      return
+    }
     // B5：静态路径预检（见 unsafeRawStaticPath 注释）。
     const rawPath = String(req.url ?? "/").split("?")[0]
     if (!rawPath.startsWith("/api/")) {
@@ -3960,6 +4293,7 @@ export async function startDaemon(opts = {}) {
         return
       }
       if (managed && !mine.length) shutdown("插件已从 magpie 移除（plugins.json 无本插件条目）")
+      pluginAllowedHosts = readPluginAllowedHosts()
     } catch (e) {
       log("[plugins.json] " + shortErr(e))
     }

@@ -235,28 +235,35 @@ describe("serveUrl 取值链（computeServeUrl 纯函数）", () => {
 describe("serveUrl 集成：/api/state 的取值链与向后兼容", () => {
   const env = { MAGPIE_PUBLIC_URL: undefined }
 
-  test("带 Host: 192.0.2.10:4390 → serveUrl 原样采用（用户实际访问地址）", async () => {
-    const h = await boot()
+  test("非回环绑定（0.0.0.0）带合法 IP Host: 192.0.2.10:4390 → serveUrl 原样采用；回环绑定拒绝非回环 Host", async () => {
+    const hLoop = await boot()
     try {
-      const s = parseState(await getWithHost(h.port, "/api/state", "192.0.2.10:4390"))
+      const denied = await getWithHost(hLoop.port, "/api/state", "192.0.2.10:4390")
+      assert.equal(denied.status, 403, "回环绑定仅放行回环与显式白名单 Host（防 DNS Rebinding）")
+    } finally {
+      await hLoop.stop()
+    }
+    const hWild = await boot({ host: "0.0.0.0" })
+    try {
+      const s = parseState(await getWithHost(hWild.port, "/api/state", "192.0.2.10:4390"))
       assert.equal(s.serveUrl, "http://192.0.2.10:4390/")
       assert.equal(BAD.test(s.serveUrl), false)
     } finally {
-      await h.stop()
+      await hWild.stop()
     }
   })
 
-  test("无 Host 头 + MAGPIE_PUBLIC_URL → 该 hostname + 守护进程端口；Host 在场时优先级更高", async () => {
+  test("无 Host 头直接被 403 拦截；配置 MAGPIE_PUBLIC_URL 后白名单域名与局域网 IP 均可用", async () => {
     const prev = process.env.MAGPIE_PUBLIC_URL
     process.env.MAGPIE_PUBLIC_URL = "http://192.0.2.20:3425"
-    const h = await boot()
+    const h = await boot({ host: "0.0.0.0" })
     try {
-      const s1 = parseState(
-        await rawGetWithHost(h.port, "", true).then((r) => ({ status: 200, body: r.body })),
-      )
-      assert.equal(s1.serveUrl, `http://192.0.2.20:${h.port}/`, "② 用 MAGPIE_PUBLIC_URL 的 hostname + 本进程端口")
+      const noHost = await rawGetWithHost(h.port, "", true)
+      assert.match(noHost.head, /HTTP\/1\.[01] 403/, "缺失 Host 头必须 403 拒绝（防 DNS Rebinding）")
+      const s1 = parseState(await getWithHost(h.port, "/api/state", "192.0.2.20:4390"))
+      assert.equal(s1.serveUrl, "http://192.0.2.20:4390/")
       const s2 = parseState(await getWithHost(h.port, "/api/state", "198.51.100.5:4390"))
-      assert.equal(s2.serveUrl, "http://198.51.100.5:4390/", "① 合法 Host 头仍然最优先")
+      assert.equal(s2.serveUrl, "http://198.51.100.5:4390/", "① 合法 IP Host 头仍然最优先")
       assert.equal(BAD.test(s1.serveUrl + s2.serveUrl), false)
     } finally {
       if (prev === undefined) delete process.env.MAGPIE_PUBLIC_URL
@@ -265,14 +272,12 @@ describe("serveUrl 集成：/api/state 的取值链与向后兼容", () => {
     }
   })
 
-  test("畸形/恶意 Host（裸报文可发的那种）不进入 serveUrl，落到下一级兜底", async () => {
+  test("畸形/恶意 Host（含 DNS Rebinding 域名）直接在入口 403 拦截", async () => {
     const h = await boot()
     try {
-      const fallback = `http://127.0.0.1:${h.port}/`
       for (const host of ["0.0.0.0:4390", "evil.com:1", "<script>alert(1)</script>:4390", "192.0.2.5 :4390", "localhost/../", `${"a".repeat(300)}:4390`]) {
-        const s = parseState(await rawGetWithHost(h.port, host).then((r) => ({ status: 200, body: r.body })))
-        assert.equal(s.serveUrl, fallback, `Host ${JSON.stringify(host)} 必须被拒并兜底`)
-        assert.equal(BAD.test(s.serveUrl), false)
+        const r = await rawGetWithHost(h.port, host)
+        assert.match(r.head, /HTTP\/1\.[01] (400|403)/, `Host ${JSON.stringify(host)} 必须被入口拒绝`)
       }
     } finally {
       await h.stop()

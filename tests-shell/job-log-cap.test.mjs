@@ -159,7 +159,10 @@ describe("job.log 出门长度上限（F2：LOG_MAX_LINES=2000，对齐前端客
         body: JSON.stringify({ uids: [UID] }),
       })
       assert.equal(run1.status, 200)
-      await fetch(`http://127.0.0.1:${h.port}/api/stop`, { method: "POST" })
+      await fetch(`http://127.0.0.1:${h.port}/api/stop`, {
+        method: "POST",
+        headers: { "x-workbuddy-requested-with": "1" },
+      })
       await tick(20)
       const run2 = await fetch(`http://127.0.0.1:${h.port}/api/run`, {
         method: "POST",

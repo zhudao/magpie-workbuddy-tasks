@@ -78,6 +78,7 @@ describe("issue #9：宿主重启防误杀与守护进程保活", () => {
       // 2) 直接打 POST /api/shutdown?pid=错误pid → 409 pid mismatch
       const direct = await fetch(`http://127.0.0.1:${r.info.port}/api/shutdown?pid=${wrongPid}`, {
         method: "POST",
+        headers: { "x-workbuddy-requested-with": "1" },
       })
       assert.equal(direct.status, 409)
       const body = await direct.json()

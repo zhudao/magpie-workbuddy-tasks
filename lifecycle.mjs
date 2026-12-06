@@ -396,7 +396,10 @@ export async function shutdownDaemon(info, timeoutMs = 2500) {
     const qs = info.pid != null ? `?pid=${encodeURIComponent(String(info.pid))}` : ""
     const res = await fetch(`http://127.0.0.1:${info.port}/api/shutdown${qs}`, {
       method: "POST",
-      headers: info.key ? { authorization: `Bearer ${info.key}` } : undefined,
+      headers: {
+        ...(info.key ? { authorization: `Bearer ${info.key}` } : {}),
+        "x-workbuddy-requested-with": "1",
+      },
       signal: AbortSignal.timeout(timeoutMs),
     })
     return res.ok

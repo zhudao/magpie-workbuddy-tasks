@@ -388,16 +388,19 @@ export class ApiError extends Error {
   }
 }
 
-// 守护进程无鉴权：fetch 只带 Content-Type，不设 Authorization，URL 不带 ?k=。
+// 守护进程免手填密钥，但所有写操作均受 Host / Origin / 自定义头 CSRF 保护：
+// 写请求必须携带 X-WorkBuddy-Requested-With: 1，带请求体时必须为 application/json。
 async function apiOnce(path, { method = "GET", body, params } = {}) {
   const url = new URL(path, location.href);
   if (params) for (const [k, v] of Object.entries(params)) url.searchParams.set(k, String(v));
+  const m = String(method || "GET").toUpperCase();
   const headers = {};
+  if (m !== "GET" && m !== "HEAD") headers["X-WorkBuddy-Requested-With"] = "1";
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let res;
   try {
     res = await fetch(url, {
-      method,
+      method: m,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
@@ -5228,12 +5231,18 @@ async function exportAccounts(btn) {
   status.textContent = `正在导出（${SCOPE_NAMES[scope] ?? scope} · ${secrets ? "含凭据" : "脱敏"}）…`;
   const doFetch = async () => {
     const url = new URL("api/accounts/export", location.href);
-    url.searchParams.set("secrets", secrets ? "1" : "0");
-    url.searchParams.set("download", "1");
-    if (uids.length) url.searchParams.set("uid", uids.join(","));
+    const payload = { secrets: !!secrets, download: true };
+    if (uids.length) payload.uids = uids;
     let res;
     try {
-      res = await fetch(url);
+      res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-WorkBuddy-Requested-With": "1",
+        },
+        body: JSON.stringify(payload),
+      });
     } catch {
       const err = new Error("连不上守护进程");
       err.network = true;
@@ -5290,12 +5299,13 @@ async function exportAccounts(btn) {
 // impState.blob = 预览用的已解析对象（确认必须与预览同一份内容）；previewOk = 预览
 // 成功才显示「确认写入」。textarea / 文件的任何变动都让预览失效 —— 后端的哈希竞态
 // 守卫只盯 plugin-auth.json 的变化，「导入内容改了没重新预览」只能前端挡。
-const impState = { blob: null, previewOk: false, totals: null };
+const impState = { blob: null, previewOk: false, previewToken: "", totals: null };
 
 function impInvalidate(note) {
   const wasOk = impState.previewOk;
   impState.blob = null;
   impState.previewOk = false;
+  impState.previewToken = "";
   impState.totals = null;
   $("#impConfirmBtn").hidden = true;
   if (wasOk && note) setImpStatus(note);
@@ -5332,6 +5342,7 @@ async function importPreview() {
     const r = await api("api/accounts/import", { method: "POST", body: { blob: parsed, confirm: false } });
     impState.blob = parsed;
     impState.previewOk = true;
+    impState.previewToken = typeof r?.previewToken === "string" ? r.previewToken : "";
     impState.totals = r?.preview?.totals ?? null;
     renderImportPreview(r);
     setImpStatus(String(r?.note ?? "预览未写入任何文件"));
@@ -5453,8 +5464,11 @@ async function importConfirm() {
   btn.disabled = true;
   setImpStatus("正在写入 plugin-auth.json…");
   try {
-    // confirm:true 写盘（写前自动备份）
-    const r = await api("api/accounts/import", { method: "POST", body: { blob: impState.blob, confirm: true } });
+    // confirm:true 写盘（写前自动备份，并附带预览阶段签发的一次性 previewToken）
+    const r = await api("api/accounts/import", {
+      method: "POST",
+      body: { blob: impState.blob, confirm: true, previewToken: impState.previewToken },
+    });
     impInvalidate(); // 本次预览已被消耗：再写必须重新预览
     $("#impResult").replaceChildren();
     renderImportResult(r);

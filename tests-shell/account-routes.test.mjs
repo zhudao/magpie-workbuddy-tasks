@@ -72,6 +72,7 @@ const post = (port, path, body, key) =>
   fetch(base(port) + path, {
     method: "POST",
     headers: {
+      "x-workbuddy-requested-with": "1",
       ...(key ? { authorization: `Bearer ${key}` } : {}),
       ...(body !== undefined ? { "content-type": "application/json" } : {}),
     },
@@ -112,6 +113,7 @@ describe("路由登记表（单一真相：routeNeedsKey 恒 false / API_ROUTE_A
       "POST /api/account/toggle",
       "POST /api/account/unfreeze",
       "POST /api/accounts",
+      "POST /api/accounts/export",
       "POST /api/accounts/import",
       "POST /api/campaign/claim",
       "POST /api/campaign/run",
@@ -172,16 +174,20 @@ describe("免密钥口径 HTTP 实测", () => {
       const toggle = await post(env.h.port, "/api/account/toggle", { uid: "cn-uid-a", tasksEnabled: true }, null)
       assert.equal(toggle.status, 200)
       assert.equal((await toggle.json()).uid, "cn-uid-a")
-      const exp = await get(env.h.port, "/api/accounts/export?secrets=1")
-      assert.equal(exp.status, 200, "含凭据的真值导出同样免密钥")
+      const exp = await post(env.h.port, "/api/accounts/export", { secrets: true }, null)
+      assert.equal(exp.status, 200, "POST 含凭据的真值导出免密钥可用")
+      assert.equal((await get(env.h.port, "/api/accounts/export?secrets=1")).status, 405, "GET 禁止含凭据导出")
+      const impBlob = { accounts: [cnRow({ uid: "cn-fresh-nokey", expSec: expSecIn(5) })] }
+      const impPv = await (await post(env.h.port, "/api/accounts/import", { blob: impBlob }, null)).json()
+      assert.ok(impPv.previewToken, "预览返回一次性 previewToken")
       const imp = await post(
         env.h.port,
         "/api/accounts/import",
-        { blob: { accounts: [cnRow({ uid: "cn-fresh-nokey", expSec: expSecIn(5) })] }, confirm: true },
+        { blob: impBlob, confirm: true, previewToken: impPv.previewToken },
         null,
       )
       assert.equal(imp.status, 200)
-      assert.equal((await imp.json()).wrote, true, "导入确认（写盘）免密钥可用")
+      assert.equal((await imp.json()).wrote, true, "导入确认（写盘）凭 previewToken 免密钥可用")
 
       // 业务报错类：404（无 job）/ 404（未知 uid）/ 500（本测试引擎没有 tasks 模块）
       // ——都是有业务理由的非 401 响应
@@ -197,8 +203,8 @@ describe("免密钥口径 HTTP 实测", () => {
 
       // 带旧密钥（对/错都行）继续可用：平滑过渡，不报 400/401
       assert.equal((await post(env.h.port, "/api/settings", { claim: true }, "wrong-key")).status, 200)
-      assert.equal((await get(env.h.port, "/api/accounts/export?secrets=1", "wrong-key")).status, 200)
-      assert.equal((await get(env.h.port, "/api/accounts/export?secrets=1&k=whatever")).status, 200)
+      assert.equal((await post(env.h.port, "/api/accounts/export", { secrets: true }, "wrong-key")).status, 200)
+      assert.equal((await get(env.h.port, "/api/accounts/export?k=whatever")).status, 200)
     } finally {
       await env.h.stop()
       env.cleanup() // 先停 daemon 再删：避免在途异步写把目录重建出来
@@ -248,11 +254,28 @@ describe("免密钥口径 HTTP 实测", () => {
 
 // ---- 导出路由 -----------------------------------------------------------------
 
-describe("GET /api/accounts/export（hub 语义 + 纯国内版默认）", () => {
-  test("缺省（secrets=1，无 realm）：免密钥真值导出，且只含国内版", async () => {
+describe("GET/POST /api/accounts/export（安全默认脱敏 + POST 含凭据 + 纯国内版默认）", () => {
+  test("GET 默认脱敏且禁止 secrets=1；POST 显式 secrets:true 真值导出且只含国内版", async () => {
     const env = await boot({ authObj: nineEntryAuth({ nowMs: NOW }) })
     try {
-      const res = await get(env.h.port, "/api/accounts/export?secrets=1")
+      // GET 默认脱敏：绝不返回 accessToken / refreshToken
+      const defGet = await get(env.h.port, "/api/accounts/export")
+      assert.equal(defGet.status, 200)
+      const defDoc = await defGet.json()
+      assert.equal(defDoc.count, 2)
+      for (const row of defDoc.accounts) {
+        assert.ok(!("accessToken" in row) && !("refreshToken" in row), "GET 缺省导出必须脱敏")
+      }
+      assert.equal((await get(env.h.port, "/api/accounts/export?secrets=1")).status, 405, "GET secrets=1 必须拒绝")
+
+      // POST 缺省也脱敏
+      const defPost = await (await post(env.h.port, "/api/accounts/export", {}, null)).json()
+      for (const row of defPost.accounts) {
+        assert.ok(!("accessToken" in row) && !("refreshToken" in row), "POST 缺省也必须脱敏")
+      }
+
+      // POST 显式 secrets: true → 真值导出，且只含国内版
+      const res = await post(env.h.port, "/api/accounts/export", { secrets: true }, null)
       assert.equal(res.status, 200)
       const doc = await res.json()
       assert.equal(doc.format, "workbuddy-accounts")
@@ -289,12 +312,12 @@ describe("GET /api/accounts/export（hub 语义 + 纯国内版默认）", () => 
       assert.deepEqual(intl.accounts.map((r) => r.realm), ["intl", "intl", "intl"])
       assert.deepEqual(intl.accounts.map((r) => r.uid).sort(), ["intl-uid-a", "intl-uid-b", "intl-uid-c"])
 
-      // 逃生口配 secrets=1：国际版真值导出也只在显式请求时出现
-      const intlSecret = await (await get(env.h.port, "/api/accounts/export?realm=intl&secrets=1")).json()
+      // 逃生口配 secrets:true：经 POST 显式请求才出国际版真值
+      const intlSecret = await (await post(env.h.port, "/api/accounts/export", { realm: "intl", secrets: true }, null)).json()
       assert.equal(intlSecret.count, 3)
       assert.ok(intlSecret.accounts.every((r) => typeof r.accessToken === "string" && r.accessToken.length > 8))
 
-      const one = await get(env.h.port, "/api/accounts/export?uid=cn-uid-a&secrets=0&download=1")
+      const one = await post(env.h.port, "/api/accounts/export", { uids: ["cn-uid-a"], secrets: false, download: true }, null)
       assert.equal(one.status, 200)
       assert.match(one.headers.get("content-disposition") ?? "", /^attachment; filename="workbuddy-accounts-cn-uid-a\d{8}-\d{6}\.json"$/)
       assert.equal(one.headers.get("cache-control"), "no-store")
@@ -353,10 +376,11 @@ describe("POST /api/accounts/import（两段式）", () => {
     const env = await boot({ authObj: nineEntryAuth({ nowMs: NOW }) })
     try {
       const beforeBytes = readFileSync(env.authFile, "utf8")
-      // 先预览，再确认 —— 两步都不带任何密钥（免密钥口径）
+      // 先预览拿 previewToken，再确认 —— 两步都不带任何密钥（免密钥口径）
       const pv = await (await post(env.h.port, "/api/accounts/import", { blob: { accounts: [freshRow()] } }, null)).json()
       assert.equal(pv.wrote, false)
-      const res = await post(env.h.port, "/api/accounts/import", { blob: { accounts: [freshRow()] }, confirm: true }, null)
+      assert.ok(pv.previewToken)
+      const res = await post(env.h.port, "/api/accounts/import", { blob: { accounts: [freshRow()] }, confirm: true, previewToken: pv.previewToken }, null)
       assert.equal(res.status, 200)
       const body = await res.json()
       assert.equal(body.wrote, true)
@@ -400,18 +424,17 @@ describe("POST /api/accounts/import（两段式）", () => {
       const raw = JSON.parse(readFileSync(env.authFile, "utf8"))
       raw["workbuddy#3592pb"].expires = NOW - DAY
       writeFileSync(env.authFile, JSON.stringify(raw, null, 2) + "\n")
-      const pv = (
-        await (
-          await post(env.h.port, "/api/accounts/import", {
-            blob: {
-              accounts: [
-                cnRow({ uid: "cn-uid-a", expSec: expSecIn(1) }), // 现有未过期 → skip
-                cnRow({ uid: "cn-uid-b", expSec: expSecIn(40) }),
-              ],
-            },
-          }, null)
-        ).json()
-      ).preview
+      const pvRes = await (
+        await post(env.h.port, "/api/accounts/import", {
+          blob: {
+            accounts: [
+              cnRow({ uid: "cn-uid-a", expSec: expSecIn(1) }), // 现有未过期 → skip
+              cnRow({ uid: "cn-uid-b", expSec: expSecIn(40) }),
+            ],
+          },
+        }, null)
+      ).json()
+      const pv = pvRes.preview
       assert.equal(pv.totals.skips, 1)
       assert.match(pv.skips[0].reason, /现有 token 未过期/)
       assert.equal(pv.totals.updates, 1)
@@ -425,6 +448,7 @@ describe("POST /api/accounts/import（两段式）", () => {
             accounts: [cnRow({ uid: "cn-uid-a", expSec: expSecIn(1) }), cnRow({ uid: "cn-uid-b", expSec: expSecIn(40) })],
           },
           confirm: true,
+          previewToken: pvRes.previewToken,
         },
         null,
       )
@@ -454,7 +478,7 @@ describe("POST /api/accounts/import（两段式）", () => {
       const pv = await (await post(env.h.port, "/api/accounts/import", { blob: { accounts: [intlRow] } }, null)).json()
       assert.equal(pv.preview.totals.rejects, 1)
       assert.equal(pv.preview.rejects[0].reason, "只同步国内版 workbuddy，国际版账号不导入")
-      const res = await post(env.h.port, "/api/accounts/import", { blob: { accounts: [intlRow] }, confirm: true }, null)
+      const res = await post(env.h.port, "/api/accounts/import", { blob: { accounts: [intlRow] }, confirm: true, previewToken: pv.previewToken }, null)
       assert.equal(res.status, 200)
       const body = await res.json()
       assert.equal(body.wrote, false)
@@ -471,18 +495,19 @@ describe("POST /api/accounts/import（两段式）", () => {
     try {
       const pv = await post(env.h.port, "/api/accounts/import", { blob: { accounts: [freshRow()] } }, null)
       assert.equal(pv.status, 200)
+      const pvBody = await pv.json()
       // 模拟 magpie 刷新：改文件
       const raw = JSON.parse(readFileSync(env.authFile, "utf8"))
       raw.workbuddy.expires = NOW + 5 * DAY
       writeFileSync(env.authFile, JSON.stringify(raw, null, 2) + "\n")
-      const res = await post(env.h.port, "/api/accounts/import", { blob: { accounts: [freshRow()] }, confirm: true }, null)
+      const res = await post(env.h.port, "/api/accounts/import", { blob: { accounts: [freshRow()] }, confirm: true, previewToken: pvBody.previewToken }, null)
       assert.equal(res.status, 409)
       const body = await res.json()
       assert.equal(body.needRepreview, true)
       assert.match(body.error, /预览后发生了变化/)
       // 重新预览后再确认 → 成功
-      await post(env.h.port, "/api/accounts/import", { blob: { accounts: [freshRow()] } }, null)
-      const ok = await post(env.h.port, "/api/accounts/import", { blob: { accounts: [freshRow()] }, confirm: true }, null)
+      const pv2 = await (await post(env.h.port, "/api/accounts/import", { blob: { accounts: [freshRow()] } }, null)).json()
+      const ok = await post(env.h.port, "/api/accounts/import", { blob: { accounts: [freshRow()] }, confirm: true, previewToken: pv2.previewToken }, null)
       assert.equal(ok.status, 200)
       assert.equal((await ok.json()).wrote, true)
     } finally {
@@ -517,13 +542,21 @@ describe("POST /api/accounts/import（两段式）", () => {
       assert.equal(empty.status, 400)
       assert.match((await empty.json()).error, /no accounts found/)
 
-      const none = await post(env.h.port, "/api/accounts/import", { blob: { accounts: [freshRow()] }, confirm: true }, null)
+      // 未预览直接 confirm → 409 needRepreview
+      const direct = await post(env.h.port, "/api/accounts/import", { blob: { accounts: [freshRow()] }, confirm: true }, null)
+      assert.equal(direct.status, 409)
+      assert.equal((await direct.json()).needRepreview, true)
+
+      const pv = await (await post(env.h.port, "/api/accounts/import", { blob: { accounts: [freshRow()] } }, null)).json()
+      const none = await post(env.h.port, "/api/accounts/import", { blob: { accounts: [freshRow()] }, confirm: true, previewToken: pv.previewToken }, null)
       assert.equal(none.status, 200)
       assert.equal((await none.json()).wrote, true, "有效变更正常写")
       // 全 skip 的确认
       const env2 = await boot({ authObj: nineEntryAuth({ nowMs: NOW }) })
       try {
-        const skipConfirm = await post(env.h.port, "/api/accounts/import", { blob: { accounts: [cnRow({ uid: "cn-uid-a", expSec: expSecIn(1) })] }, confirm: true }, null)
+        const skipBlob = { accounts: [cnRow({ uid: "cn-uid-a", expSec: expSecIn(1) })] }
+        const skipPv = await (await post(env2.h.port, "/api/accounts/import", { blob: skipBlob }, null)).json()
+        const skipConfirm = await post(env2.h.port, "/api/accounts/import", { blob: skipBlob, confirm: true, previewToken: skipPv.previewToken }, null)
         assert.equal(skipConfirm.status, 200)
         const body = await skipConfirm.json()
         assert.equal(body.wrote, false)
