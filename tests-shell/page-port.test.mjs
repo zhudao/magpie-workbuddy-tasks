@@ -114,4 +114,28 @@ describe("resolveDashboardUrl：①②③④ 顺序不变，仅 ②/④ 的端�
     assert.equal(resolvePort(undefined), "4390")
     assert.equal(resolveDashboardUrl("", resolvePort(undefined)), "http://127.0.0.1:4390")
   })
+
+  test("Issue #17：桌面端 wails.localhost / *.localhost 视为回环并归一为 127.0.0.1:<port>", () => {
+    const { isLoopbackHost, resolveDashboardUrl } = loadPage({ hostname: "wails.localhost" })
+    // isLoopbackHost 识别 *.localhost 且拒绝伪装/畸形串
+    for (const ok of ["127.0.0.1", "localhost", "::1", "[::1]", "wails.localhost", "WAILS.LOCALHOST", "a.b.localhost"]) {
+      assert.equal(isLoopbackHost(ok), true, `${ok} 应视为回环`)
+    }
+    for (const bad of ["192.0.2.10", "localhost.evil.com", "notlocalhost", "evil-localhost", ".localhost", "a..localhost", "-a.localhost"]) {
+      assert.equal(isLoopbackHost(bad), false, `${bad} 不应视为回环`)
+    }
+    // 无 dashboardUrl 时归一为 127.0.0.1:<port>，避免暴露 WebView2 内部 Host
+    assert.equal(resolveDashboardUrl("", "4390"), "http://127.0.0.1:4390")
+    assert.equal(resolveDashboardUrl("", "8761"), "http://127.0.0.1:8761")
+    assert.equal(loadPage({ hostname: "sub.wails.localhost" }).resolveDashboardUrl("", "4390"), "http://127.0.0.1:4390")
+    // 显式回环 dashboardUrl（③）不会被 wails.localhost 误判为非回环而覆盖
+    assert.equal(resolveDashboardUrl("http://127.0.0.1:5000/", "8761"), "http://127.0.0.1:5000/")
+    // 显式非回环 dashboardUrl（①）依然最优先
+    assert.equal(resolveDashboardUrl("https://wb.example.com/", "4390"), "https://wb.example.com/")
+    // 局域网访问 magpie 时，回环选项 http://wails.localhost:5000/ 让位给推导局域网地址（② > ③）
+    assert.equal(
+      loadPage({ hostname: "192.0.2.10" }).resolveDashboardUrl("http://wails.localhost:5000/", "8761"),
+      "http://192.0.2.10:8761",
+    )
+  })
 })

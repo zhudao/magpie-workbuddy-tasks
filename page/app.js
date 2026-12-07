@@ -40,6 +40,8 @@
 
   // ---- 看板地址 ----------------------------------------------------------------
 
+  var SUBDOMAIN_LOCALHOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost$/;
+
   function hostOf(url) {
     try {
       return new URL(url).hostname;
@@ -48,8 +50,14 @@
     }
   }
 
+  function isSubdomainLocalhost(h) {
+    var s = String(h || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+    return SUBDOMAIN_LOCALHOST_RE.test(s);
+  }
+
   function isLoopbackHost(h) {
-    return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
+    var s = String(h || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+    return s === "127.0.0.1" || s === "localhost" || s === "::1" || SUBDOMAIN_LOCALHOST_RE.test(s);
   }
 
   // 端口只能来自插件选项 magpie.options.get()（见 consumeHost）：本卡跑在
@@ -75,6 +83,9 @@
   // 页面被 magpie 以 /_magpie/plugin/<token>/ 的形式服务在 magpie 自己的主机上，
   // 所以 location.hostname 就是用户访问 magpie 用的地址：用 192.0.2.10 打开
   // magpie，看板地址就是 http://192.0.2.10:<port>，不再死写 127.0.0.1。
+  // 桌面端（Wails v3 / WebView2）会把插件页承载在 wails.localhost 等 *.localhost
+  // 内部回环主机上；推导看板地址时将其归一为 127.0.0.1，避免外部浏览器或 WebView2
+  // 对内部 Host 的特殊处理。
   // 沙箱虽是无同源（opaque origin），仍可读取自身 location。
   function derivedDashboardUrl(port) {
     var h = "";
@@ -82,6 +93,7 @@
       h = location.hostname || "";
     } catch (e) { h = ""; }
     if (!h || h === "0.0.0.0" || h === "::") return "";
+    if (isSubdomainLocalhost(h)) h = "127.0.0.1";
     return "http://" + h + ":" + (port || DEFAULT_PORT);
   }
 
@@ -111,7 +123,7 @@
     updateTunnelHint(url);
   }
 
-  // dashboardUrl 写的是回环地址（127.0.0.1/localhost/::1）时提示 SSH 隧道用法：
+  // dashboardUrl 写的是回环地址（127.0.0.1/localhost/*.localhost/::1）时提示 SSH 隧道用法：
   // 隧道映射后仍可用 127.0.0.1:<port> 打开，无需改选项。非回环地址或解析失败
   // 一律静默隐藏，不炸页面（沙箱页零网络、零报错的纪律不变）。
   function updateTunnelHint(url) {
@@ -120,8 +132,7 @@
     var port = "";
     try {
       var u = new URL(url);
-      var h = u.hostname;
-      if (h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1") {
+      if (isLoopbackHost(u.hostname)) {
         port = u.port || (u.protocol === "https:" ? "443" : "80");
       }
     } catch (e) { port = ""; }
@@ -313,7 +324,11 @@
   // 仅测试用：本文件是经典 IIFE，无法被 import；tests-shell/page-port.test.mjs 用
   // node:vm 加载后从这里取纯函数断言端口解析边界。运行时无人依赖它，宿主缺 window 也不炸。
   try {
-    window.__wbPagePure = { resolvePort: resolvePort, resolveDashboardUrl: resolveDashboardUrl };
+    window.__wbPagePure = {
+      resolvePort: resolvePort,
+      resolveDashboardUrl: resolveDashboardUrl,
+      isLoopbackHost: isLoopbackHost,
+    };
   } catch (e) {}
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
