@@ -1,5 +1,21 @@
 # 更新日志
 
+## 0.4.10 — 2026-12-07
+
+**修复 Magpie 桌面端（Windows Wails v3 / WebView2）经 `wails.localhost` 打开看板被 Host 白名单 403 拦截的问题**（closes #17）。
+
+### 修
+
+- **Host 白名单按 RFC 6761 识别 `*.localhost` 回环域名（`daemon.mjs`）**：
+  - `isLoopbackHostname()` 新增合法子标签 `*.localhost` 判定（放行 `wails.localhost` 及多级子域名如 `a.b.localhost`），同时严格校验 DNS 标签格式，拒绝 `.localhost`、`..localhost`、`-a.localhost`、`localhost.evil.com`、`notlocalhost`、`wails.localhost.` 等畸形或伪装 Host，且不弱化同源 `Origin` 与 CSRF 防线。
+- **入口卡识别 `*.localhost` 并归一为 `127.0.0.1:<port>`（`page/app.js`）**：
+  - `isLoopbackHost()` 与 `updateTunnelHint()` 同步支持 `*.localhost`，不再将 `wails.localhost` 误判为非回环主机而覆盖显式回环 `dashboardUrl`。
+  - `derivedDashboardUrl()` 在 Magpie 桌面端以 `wails.localhost` 等 `*.localhost` 承载插件页时，将推导出的看板地址归一为 `http://127.0.0.1:<port>`，避免 WebView2 或外部浏览器对内部 Host 的特殊处理差异。
+
+### 自查
+
+- 全量测试 **724** 项用例（85 suites）全部通过（新增 `tests-shell/security-csrf-rebinding.test.mjs` 与 `tests-shell/page-port.test.mjs` 的 Issue #17 回归用例）及 NAS Magpie 容器实机验证。
+
 ## 0.4.9 — 2026-12-06
 
 **纵深安全加固：阻断跨站 CSRF 改写上游域名窃取 Token 与 DNS Rebinding 读走默认导出**。

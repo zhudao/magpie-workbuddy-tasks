@@ -79,9 +79,9 @@ import { beijingDateKey, beijingHour, DEFAULT_GAP_MS, MIN_UPSTREAM_GAP_MS } from
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const VERSION = (() => {
   try {
-    return String(JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8")).version || "0.4.9")
+    return String(JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8")).version || "0.4.10")
   } catch {
-    return "0.4.9"
+    return "0.4.10"
   }
 })()
 
@@ -290,9 +290,14 @@ const SECURITY_HEADERS = Object.freeze({
 const HTML_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
 
+// RFC 6761 保留整个 .localhost 命名空间给回环地址（Magpie 桌面端 Wails v3 / WebView2
+// 使用 wails.localhost 承载插件页）；每个子标签须为合法 DNS 标签（1-63 字符、首尾字母数字），
+// 拒绝 .localhost / ..localhost / -a.localhost / localhost.evil.com / notlocalhost 等畸形或伪装串。
+const SUBDOMAIN_LOCALHOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost$/
+
 export function isLoopbackHostname(h) {
   const s = String(h ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "")
-  return s === "127.0.0.1" || s === "localhost" || s === "::1"
+  return s === "127.0.0.1" || s === "localhost" || s === "::1" || SUBDOMAIN_LOCALHOST_RE.test(s)
 }
 
 // 解析 Host 头为 {hostname, port, raw}（全小写；IPv6 去方括号）。
@@ -349,7 +354,7 @@ export function parseAllowedHosts(input) {
 }
 
 // 全局 Host 白名单校验（防 DNS Rebinding）：
-//   - 始终放行回环主机（127.0.0.1 / localhost / ::1）；
+//   - 始终放行回环主机（127.0.0.1 / localhost / *.localhost / ::1，RFC 6761）；
 //   - 放行显式白名单主机（WB_ALLOWED_HOSTS / MAGPIE_PUBLIC_URL / plugins.json dashboardUrl）；
 //   - 非回环绑定（如 0.0.0.0 / :: / 局域网网卡 IP）额外放行纯 IPv4/IPv6 字面量（纯 IP 无法 DNS Rebinding）；
 //   - 其余任意未登记域名（如 evil.com）一律拒绝返回 false。

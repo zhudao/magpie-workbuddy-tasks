@@ -17,6 +17,7 @@ import { join } from "node:path"
 
 import {
   startDaemon,
+  isLoopbackHostname,
   isAllowedRequestHost,
   isSafeOrigin,
   isAllowedUpstreamBase,
@@ -116,6 +117,36 @@ describe("安全纯函数：Host 白名单 / Origin 校验 / 上游白名单", (
       }),
       true,
     )
+    // RFC 6761 *.localhost 命名空间（Issue #17：Magpie 桌面端 Wails v3 / WebView2 使用 wails.localhost）
+    assert.equal(isLoopbackHostname("wails.localhost"), true)
+    assert.equal(isLoopbackHostname("WAILS.LOCALHOST"), true)
+    assert.equal(isLoopbackHostname("a.b.localhost"), true)
+    assert.equal(isLoopbackHostname("sub-1.wails.localhost"), true)
+    assert.equal(isLoopbackHostname(".localhost"), false)
+    assert.equal(isLoopbackHostname("..localhost"), false)
+    assert.equal(isLoopbackHostname("a..localhost"), false)
+    assert.equal(isLoopbackHostname("-a.localhost"), false)
+    assert.equal(isLoopbackHostname("a-.localhost"), false)
+    assert.equal(isLoopbackHostname("localhost.evil.com"), false)
+    assert.equal(isLoopbackHostname("notlocalhost"), false)
+    assert.equal(isLoopbackHostname("evil-localhost"), false)
+    assert.equal(isLoopbackHostname("wails.localhost."), false)
+
+    assert.equal(isAllowedRequestHost("wails.localhost:4390", { bindHost: "127.0.0.1" }), true)
+    assert.equal(isAllowedRequestHost("WAILS.LOCALHOST:4390", { bindHost: "127.0.0.1" }), true)
+    assert.equal(isAllowedRequestHost("wails.localhost", { bindHost: "127.0.0.1" }), true)
+    assert.equal(isAllowedRequestHost("a.b.localhost:4390", { bindHost: "127.0.0.1" }), true)
+    assert.equal(isAllowedRequestHost("wails.localhost:4390", { bindHost: "0.0.0.0" }), true)
+    assert.equal(isAllowedRequestHost("localhost.evil.com:4390", { bindHost: "127.0.0.1" }), false)
+    assert.equal(isAllowedRequestHost("notlocalhost:4390", { bindHost: "127.0.0.1" }), false)
+    assert.equal(isAllowedRequestHost("evil-localhost:4390", { bindHost: "127.0.0.1" }), false)
+    assert.equal(isAllowedRequestHost(".localhost:4390", { bindHost: "127.0.0.1" }), false)
+    assert.equal(isAllowedRequestHost("a..localhost:4390", { bindHost: "127.0.0.1" }), false)
+    assert.equal(isAllowedRequestHost("-a.localhost:4390", { bindHost: "127.0.0.1" }), false)
+    assert.equal(isAllowedRequestHost("wails.localhost.:4390", { bindHost: "127.0.0.1" }), false)
+    assert.equal(isAllowedRequestHost("localhost.evil.com:4390", { bindHost: "0.0.0.0" }), false)
+    assert.equal(isAllowedRequestHost("notlocalhost:4390", { bindHost: "0.0.0.0" }), false)
+
     // 通配符白名单项被忽略
     assert.equal(
       isAllowedRequestHost("any.evil.com:4390", {
@@ -308,6 +339,44 @@ describe("问题二防线：DNS Rebinding 拦截 + 导出默认脱敏 + 安全�
         headers: { host: "other.my-nas.example" },
       })
       assert.equal(bad.status, 403, "未在白名单的同后缀域名必须拒绝")
+    } finally {
+      await env.stop()
+    }
+  })
+
+  test("Issue #17：Magpie 桌面端 wails.localhost / 多级 *.localhost 放行，伪装后缀仍 403 且不绕过 CSRF", async () => {
+    const env = await bootDaemon({ host: "127.0.0.1" })
+    try {
+      for (const h of [`wails.localhost:${env.h.port}`, `sub.wails.localhost:${env.h.port}`]) {
+        const home = await reqRaw(env.h.port, { path: "/", headers: { host: h } })
+        assert.equal(home.status, 200, `Host ${h} 访问首页必须放行`)
+        const hello = await reqRaw(env.h.port, { path: "/api/hello", headers: { host: h } })
+        assert.equal(hello.status, 200, `Host ${h} 访问 /api/hello 必须放行`)
+      }
+
+      for (const badHost of [
+        `localhost.evil.com:${env.h.port}`,
+        `notlocalhost:${env.h.port}`,
+        `.localhost:${env.h.port}`,
+        `evil.example:${env.h.port}`,
+      ]) {
+        const r = await reqRaw(env.h.port, { path: "/", headers: { host: badHost } })
+        assert.equal(r.status, 403, `伪装/非法 Host ${badHost} 必须 403 拒绝`)
+      }
+
+      // wails.localhost 下跨站 Origin 仍被严格拦截
+      const csrf = await reqRaw(env.h.port, {
+        method: "POST",
+        path: "/api/settings",
+        headers: {
+          host: `wails.localhost:${env.h.port}`,
+          origin: "https://evil.example",
+          "content-type": "application/json",
+          "x-workbuddy-requested-with": "1",
+        },
+        body: JSON.stringify({ claim: false }),
+      })
+      assert.equal(csrf.status, 403, "wails.localhost 放行回环 Host 不得弱化跨站 Origin 防线")
     } finally {
       await env.stop()
     }
