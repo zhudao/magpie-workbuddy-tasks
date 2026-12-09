@@ -6,7 +6,7 @@
   <meta name="robots" content="noindex">
   <!-- 静态文件版本：必须与 package.json 的 version 一致（后端测试比对四处：
        package.json / index.mjs 的 VERSION / page 页脚 / 这个 meta）。app.js 读它做版本一致性检查。 -->
-  <meta name="wb-version" content="0.4.10">
+  <meta name="wb-version" content="0.4.11">
   <title>WorkBuddy 任务 · 看板</title>
   <link rel="icon" href="logo-mark.png" type="image/png">
   <link rel="stylesheet" href="style.css">
@@ -14,6 +14,33 @@
 </head>
 <body>
   <a class="skip-link" href="#main">跳到主内容</a>
+
+  <!-- 访问密码验证层：默认隐藏；仅开启密码鉴权且当前浏览器未登录时显示 -->
+  <div class="auth-gate" id="authGate" hidden>
+    <div class="auth-card" role="dialog" aria-modal="true" aria-labelledby="authGateTitle">
+      <div class="auth-brand">
+        <span class="auth-logo" aria-hidden="true">
+          <img src="logo-mark.png" alt="" width="44" height="44">
+        </span>
+        <h1 class="auth-title" id="authGateTitle">WorkBuddy 任务</h1>
+        <p class="auth-sub" id="authGateSub">已开启密码鉴权，请输入访问密码解锁看板</p>
+      </div>
+      <form class="auth-form" id="authLoginForm" novalidate>
+        <label class="auth-field" for="authLoginPwd">
+          <span class="field-label">访问密码</span>
+          <input
+            type="password"
+            id="authLoginPwd"
+            class="input auth-input"
+            autocomplete="current-password"
+            placeholder="请输入访问密码"
+          >
+        </label>
+        <p class="callout callout-warn auth-msg" id="authLoginErr" role="alert" hidden></p>
+        <button type="submit" class="btn auth-submit" id="authLoginBtn">解锁进入看板</button>
+      </form>
+    </div>
+  </div>
 
   <header class="appbar">
     <div class="appbar-inner">
@@ -50,9 +77,12 @@
           </svg>
           <span class="sr-only">GitHub 项目主页</span>
         </a>
-        <button type="button" class="icon-btn" id="themeBtn" aria-label="切换主题" title="切换主题">
-          <span class="theme-glyph" id="themeGlyph" aria-hidden="true">◐</span>
-          <span class="sr-only" id="themeLabel">主题：跟随系统</span>
+        <button type="button" class="icon-btn" id="settingsBtn" aria-label="看板设置" title="设置（外观与访问密码）">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+          </svg>
+          <span class="sr-only">看板设置</span>
         </button>
         <button type="button" class="ghost-btn" id="daemonStartBtn">启动命令</button>
         <button type="button" class="ghost-btn ghost-danger" id="daemonStopBtn">停止守护进程</button>
@@ -408,7 +438,7 @@
 
   <footer class="foot">
     <p>WorkBuddy 任务看板 · 数据只来自本机守护进程 · access/refresh token 不在页面显示（含凭据导出只落下载文件）</p>
-    <p>本看板无鉴权，靠网络边界保护：守护进程默认只绑 127.0.0.1；局域网可达期间同网段任何人都能触发批量任务或导出含凭据的文件，不用时请关闭端口转发。</p>
+    <p id="footAuthNote">本看板默认无密码，可在右上角「设置」中开启密码鉴权；守护进程默认只绑 127.0.0.1，对外暴露时请开启密码保护或使用 SSH 隧道。</p>
   </footer>
 
   <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
@@ -511,14 +541,118 @@
 # 可选：--port 4390 --addr 127.0.0.1 --cfg &lt;magpie 配置目录&gt; --state &lt;状态目录&gt;</pre>
       <p class="dialog-text">
         启动后打开 <code>http://127.0.0.1:4390/</code>（端口被占用会自动顺延）；
-        实际端口与绑定地址写在 <code>&lt;状态目录&gt;/daemon.json</code>。看板无鉴权，
-        默认只绑回环地址。
+        实际端口与绑定地址写在 <code>&lt;状态目录&gt;/daemon.json</code>。默认无密码且只绑回环地址，
+        如需对外访问请在看板右上角「设置」中开启密码鉴权。
       </p>
       <div class="dialog-actions">
         <button type="button" class="ghost-btn" id="cmdCopyBtn">复制命令</button>
         <button type="submit" class="btn" value="cancel">关闭</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- 看板设置弹窗（昼夜显示切换 + 密码鉴权设置） -->
+  <dialog id="settingsDialog" class="settings-dialog" aria-labelledby="settingsDlgTitle">
+    <div class="settings-body">
+      <header class="settings-head">
+        <div class="settings-head-main">
+          <h2 class="dialog-title" id="settingsDlgTitle">看板设置</h2>
+          <span class="pill pill-quiet" id="settingsAuthPill">未开启密码</span>
+        </div>
+        <button type="button" class="icon-btn settings-close" id="settingsCloseBtn" aria-label="关闭设置" title="关闭">×</button>
+      </header>
+
+      <div class="settings-scroll">
+        <!-- 外观：昼夜显示 -->
+        <section class="settings-card" aria-labelledby="settingsThemeTitle">
+          <div class="settings-card-head">
+            <h3 class="settings-card-title" id="settingsThemeTitle">昼夜显示</h3>
+            <span class="settings-card-meta" id="settingsThemeMeta">跟随系统</span>
+          </div>
+          <fieldset class="segments theme-segments" id="themeSegments">
+            <legend class="sr-only">昼夜显示模式</legend>
+            <label class="segment">
+              <input type="radio" name="themeMode" value="auto">
+              <span><span class="seg-ico" aria-hidden="true">◐</span>跟随系统</span>
+            </label>
+            <label class="segment">
+              <input type="radio" name="themeMode" value="light">
+              <span><span class="seg-ico" aria-hidden="true">☀</span>浅色</span>
+            </label>
+            <label class="segment">
+              <input type="radio" name="themeMode" value="dark">
+              <span><span class="seg-ico" aria-hidden="true">☾</span>深色</span>
+            </label>
+          </fieldset>
+          <p class="hint">仅保存在当前浏览器，切换后即时生效。</p>
+        </section>
+
+        <!-- 安全：密码鉴权 -->
+        <section class="settings-card" aria-labelledby="settingsAuthTitle">
+          <div class="settings-card-head">
+            <h3 class="settings-card-title" id="settingsAuthTitle">密码鉴权</h3>
+            <span class="settings-card-meta" id="settingsAuthMeta">默认关闭</span>
+          </div>
+
+          <form id="authConfigForm" class="auth-config-form" novalidate>
+            <label class="switch-row settings-switch">
+              <input type="checkbox" id="authEnabledToggle">
+              <span class="switch-track" aria-hidden="true"></span>
+              <span class="switch-text">
+                <strong>开启访问密码</strong>
+                <small>开启后，访问看板页面与全部 HTTP 接口均需输入密码（适合云服务器或外网反代部署）</small>
+              </span>
+            </label>
+
+            <div class="auth-fields" id="authFieldsWrap" hidden>
+              <label class="auth-field" id="authCurrentRow" for="authCurrentPwd" hidden>
+                <span class="field-label">当前密码</span>
+                <input
+                  type="password"
+                  id="authCurrentPwd"
+                  class="input"
+                  autocomplete="current-password"
+                  placeholder="输入当前密码以确认修改或关闭"
+                >
+              </label>
+
+              <label class="auth-field" id="authNewRow" for="authNewPwd" hidden>
+                <span class="field-label" id="authNewPwdLabel">设置密码</span>
+                <input
+                  type="password"
+                  id="authNewPwd"
+                  class="input"
+                  autocomplete="new-password"
+                  placeholder="至少 4 位字符"
+                >
+              </label>
+
+              <label class="auth-field" id="authConfirmRow" for="authConfirmPwd" hidden>
+                <span class="field-label">确认密码</span>
+                <input
+                  type="password"
+                  id="authConfirmPwd"
+                  class="input"
+                  autocomplete="new-password"
+                  placeholder="再次输入密码"
+                >
+              </label>
+            </div>
+
+            <p class="callout auth-msg" id="authConfigMsg" role="status" aria-live="polite" hidden></p>
+            <p class="hint">密码经 scrypt 加盐哈希存于状态目录 <code>auth.json</code>（0600），不明文落盘。</p>
+          </form>
+        </section>
+      </div>
+
+      <footer class="settings-foot">
+        <button type="button" class="ghost-btn ghost-danger" id="authLogoutBtn" hidden>锁定并退出</button>
+        <div class="dialog-actions">
+          <button type="button" class="ghost-btn" id="settingsDoneBtn">关闭</button>
+          <button type="submit" form="authConfigForm" class="btn" id="authSaveBtn">保存设置</button>
+        </div>
+      </footer>
+    </div>
   </dialog>
 
   <noscript>

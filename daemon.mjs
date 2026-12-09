@@ -79,9 +79,9 @@ import { beijingDateKey, beijingHour, DEFAULT_GAP_MS, MIN_UPSTREAM_GAP_MS } from
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const VERSION = (() => {
   try {
-    return String(JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8")).version || "0.4.10")
+    return String(JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8")).version || "0.4.11")
   } catch {
-    return "0.4.10"
+    return "0.4.11"
   }
 })()
 
@@ -242,6 +242,10 @@ function shortErr(e) {
 // 不存在需要密钥的路径。若将来要重新引入鉴权，只改 routeNeedsKey 一处即可。
 const API_ROUTE_AUTH = [
   { method: "GET", re: /^\/api\/hello$/, path: "/api/hello", note: "服务状态" },
+  { method: "GET", re: /^\/api\/auth\/status$/, path: "/api/auth/status", note: "密码鉴权状态查询" },
+  { method: "POST", re: /^\/api\/auth\/login$/, path: "/api/auth/login", note: "密码登录并签发会话 Cookie" },
+  { method: "POST", re: /^\/api\/auth\/logout$/, path: "/api/auth/logout", note: "退出登录并清除会话 Cookie" },
+  { method: "POST", re: /^\/api\/auth\/config$/, path: "/api/auth/config", note: "开关密码鉴权或修改密码" },
   { method: "GET", re: /^\/api\/state$/, path: "/api/state", note: "看板状态快照" },
   { method: "GET", re: /^\/api\/history$/, path: "/api/history", note: "历史记录" },
   { method: "GET", re: /^\/api\/credits$/, path: "/api/credits", note: "积分余额与套餐权益包明细（?uid=，?refresh=1 强制拉取）" },
@@ -453,6 +457,88 @@ function hasRequestBodyHint(req) {
 // （Authorization: Bearer / ?k=）不做任何校验、不报 400/401，平滑过渡。
 export function routeNeedsKey() {
   return false
+}
+
+// ---- 可选密码鉴权（默认关闭；state/auth.json，0600，Issue #18） ------------------
+// 默认无密码（auth.enabled === false），与既有免密钥口径 100% 兼容。
+// 当用户在看板「设置」弹窗开启密码鉴权后：
+//   - 密码使用 scrypt + 16 字节随机盐落盘 state/auth.json（0600），绝不明文存储或回显；
+//   - 登录成功后签发 HttpOnly / SameSite=Strict 的 HMAC-SHA256 会话 Cookie，原生覆盖
+//     fetch、SSE（EventSource）与导出下载；
+//   - 修改密码或重新启用会轮换签名密钥并递增 version，同时断开旧 SSE 连接，立即作废其他会话；
+//   - 本机受信任插件客户端（携带有效 daemon.key 的 index.mjs / lifecycle.mjs）继续放行。
+export const AUTH_COOKIE_NAME = "wbt_session"
+export const AUTH_MIN_PWD_LEN = 4
+export const AUTH_MAX_PWD_LEN = 128
+const AUTH_SESSION_TTL_MS = 24 * 60 * 60 * 1000 // 24 小时
+const AUTH_RATE_WINDOW_MS = 5 * 60 * 1000
+const AUTH_RATE_MAX_FAILS = 5
+const AUTH_RATE_LOCK_MS = 60 * 1000
+
+export function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
+  const s = String(salt)
+  const hash = crypto.scryptSync(String(password), s, 32).toString("hex")
+  return { salt: s, hash, algo: "scrypt" }
+}
+
+export function verifyPasswordHash(password, { salt, hash } = {}) {
+  if (typeof password !== "string" || !password || !salt || !hash) return false
+  try {
+    const expected = Buffer.from(String(hash), "hex")
+    if (expected.length !== 32) return false
+    const actual = crypto.scryptSync(password, String(salt), 32)
+    if (actual.length !== expected.length) return false
+    return crypto.timingSafeEqual(actual, expected)
+  } catch {
+    return false
+  }
+}
+
+export function parseCookies(cookieHeader) {
+  const out = Object.create(null)
+  if (typeof cookieHeader !== "string" || !cookieHeader) return out
+  for (const part of cookieHeader.split(";")) {
+    const eq = part.indexOf("=")
+    if (eq <= 0) continue
+    const k = part.slice(0, eq).trim()
+    const v = part.slice(eq + 1).trim()
+    if (k) out[k] = v
+  }
+  return out
+}
+
+export function signSessionToken({ secret, version, expMs, nonce }) {
+  const payload = `v1.${Math.floor(Number(expMs))}.${Math.floor(Number(version))}.${String(nonce)}`
+  const sig = crypto.createHmac("sha256", String(secret)).update(payload).digest("base64url")
+  return `${payload}.${sig}`
+}
+
+export function verifySessionToken(token, { secret, version, nowMs = Date.now() } = {}) {
+  if (typeof token !== "string" || !token || !secret) return { ok: false }
+  const parts = token.split(".")
+  if (parts.length !== 5) return { ok: false }
+  const [v, expStr, verStr, nonce, sig] = parts
+  if (v !== "v1" || !nonce || !sig) return { ok: false }
+  const expMs = Number(expStr)
+  const ver = Number(verStr)
+  if (!Number.isFinite(expMs) || expMs <= nowMs) return { ok: false }
+  if (!Number.isInteger(ver) || ver !== Number(version)) return { ok: false }
+  const payload = `${v}.${expStr}.${verStr}.${nonce}`
+  const expected = crypto.createHmac("sha256", String(secret)).update(payload).digest("base64url")
+  const a = Buffer.from(sig)
+  const b = Buffer.from(expected)
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return { ok: false }
+  return { ok: true, nonce, expMs, version: ver }
+}
+
+function isHttpsRequest(req) {
+  if (req?.socket?.encrypted) return true
+  const xfp = String(req?.headers?.["x-forwarded-proto"] ?? "").split(",")[0].trim().toLowerCase()
+  return xfp === "https"
+}
+
+export function buildSessionCookie(token, { maxAgeSec = Math.floor(AUTH_SESSION_TTL_MS / 1000), secure = false } = {}) {
+  return `${AUTH_COOKIE_NAME}=${token}; HttpOnly; Path=/; SameSite=Strict; Max-Age=${Math.max(0, Math.floor(maxAgeSec))}${secure ? "; Secure" : ""}`
 }
 
 // ---- 快照投影（导出供测试）-------------------------------------------------
@@ -990,6 +1076,128 @@ export async function startDaemon(opts = {}) {
   const travelRelayFile = join(stateDir, "travel-relay.json")
   let travelRelayMap = readJson(travelRelayFile, {})
   if (!travelRelayMap || typeof travelRelayMap !== "object" || Array.isArray(travelRelayMap)) travelRelayMap = {}
+
+  // 可选访问密码配置（Issue #18）：独立存于 state/auth.json（0600），绝不混入 settings.json
+  // 也不透出到 /api/state 或任何日志。默认 enabled=false（无密码）。
+  const authStateFile = join(stateDir, "auth.json")
+  function normalizeAuthState(raw) {
+    const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}
+    const salt = typeof src.salt === "string" && /^[0-9a-f]{16,128}$/i.test(src.salt) ? src.salt : ""
+    const hash = typeof src.hash === "string" && /^[0-9a-f]{64}$/i.test(src.hash) ? src.hash : ""
+    const hasPwd = Boolean(salt && hash)
+    const secret =
+      typeof src.secret === "string" && src.secret.length >= 32
+        ? src.secret
+        : crypto.randomBytes(32).toString("hex")
+    const version = Number.isInteger(src.version) && src.version >= 1 ? src.version : 1
+    return {
+      enabled: src.enabled === true && hasPwd,
+      salt,
+      hash,
+      algo: "scrypt",
+      secret,
+      version,
+      updatedAt: typeof src.updatedAt === "string" ? src.updatedAt : "",
+    }
+  }
+  let authState = normalizeAuthState(readJson(authStateFile, null))
+  const saveAuthState = () => writeJson(authStateFile, authState, 0o600)
+  const hasAuthPassword = () => Boolean(authState.salt && authState.hash)
+  const isAuthEnabled = () => authState.enabled === true && hasAuthPassword()
+
+  const revokedNonces = new Set()
+  function revokeNonce(nonce) {
+    if (!nonce) return
+    revokedNonces.add(nonce)
+    if (revokedNonces.size > 1000) {
+      const first = revokedNonces.values().next().value
+      if (first !== undefined) revokedNonces.delete(first)
+    }
+  }
+
+  function sessionFromReq(req) {
+    const cookies = parseCookies(req?.headers?.cookie)
+    const tok = cookies[AUTH_COOKIE_NAME]
+    if (!tok) return null
+    const r = verifySessionToken(tok, {
+      secret: authState.secret,
+      version: authState.version,
+      nowMs: now(),
+    })
+    if (!r.ok || revokedNonces.has(r.nonce)) return null
+    return r
+  }
+
+  function isRequestAuthenticated(req) {
+    if (!isAuthEnabled()) return true
+    if (hasValidDaemonKey(req)) return true
+    return Boolean(sessionFromReq(req))
+  }
+
+  function issueSessionCookieHeader(req) {
+    const token = signSessionToken({
+      secret: authState.secret,
+      version: authState.version,
+      expMs: now() + AUTH_SESSION_TTL_MS,
+      nonce: crypto.randomBytes(12).toString("hex"),
+    })
+    return buildSessionCookie(token, {
+      maxAgeSec: Math.floor(AUTH_SESSION_TTL_MS / 1000),
+      secure: isHttpsRequest(req),
+    })
+  }
+
+  function clearSessionCookieHeader(req) {
+    return buildSessionCookie("", { maxAgeSec: 0, secure: isHttpsRequest(req) })
+  }
+
+  // 防暴力破解：按来源 IP 统计连续失败次数（5 分钟内连续错 5 次锁定 60 秒）
+  const authFails = new Map()
+  function authClientKey(req) {
+    return String(req?.socket?.remoteAddress || "local")
+  }
+  function checkAuthRateLimit(req) {
+    const k = authClientKey(req)
+    const rec = authFails.get(k)
+    if (!rec) return 0
+    const t = now()
+    if (rec.lockedUntil > t) return Math.max(1, Math.ceil((rec.lockedUntil - t) / 1000))
+    if (t - rec.firstAt > AUTH_RATE_WINDOW_MS) authFails.delete(k)
+    return 0
+  }
+  function recordAuthFail(req) {
+    const k = authClientKey(req)
+    const t = now()
+    let rec = authFails.get(k)
+    if (!rec || t - rec.firstAt > AUTH_RATE_WINDOW_MS) {
+      rec = { count: 0, firstAt: t, lockedUntil: 0 }
+    }
+    rec.count++
+    if (rec.count >= AUTH_RATE_MAX_FAILS) {
+      rec.lockedUntil = t + AUTH_RATE_LOCK_MS
+      rec.count = 0
+    }
+    if (authFails.size >= 500 && !authFails.has(k)) {
+      const oldest = authFails.keys().next().value
+      if (oldest !== undefined) authFails.delete(oldest)
+    }
+    authFails.set(k, rec)
+  }
+  function clearAuthFail(req) {
+    authFails.delete(authClientKey(req))
+  }
+
+  function dropSseClientsForAuthChange() {
+    const payload = `data: ${JSON.stringify({ kind: "auth", event: "changed" })}\n\n`
+    for (const client of [...sseClients]) {
+      try {
+        client.write(payload)
+        client.end()
+      } catch {}
+      sseClients.delete(client)
+    }
+    sseStopPingIfIdle()
+  }
 
   function readSettings() {
     return JSON.parse(JSON.stringify(settings))
@@ -3211,6 +3419,10 @@ export async function startDaemon(opts = {}) {
         hours: settings.hours,
         host: effectiveHosts(),
       },
+      auth: {
+        enabled: isAuthEnabled(),
+        hasPassword: hasAuthPassword(),
+      },
     }
     if (accountsError) payload.notice = accountsError
     if (engine?.errors?.length) payload.engineErrors = engine.errors.map(scrub)
@@ -3291,13 +3503,14 @@ export async function startDaemon(opts = {}) {
   // 刻意不加 ETag / Last-Modified / Expires：no-store 之下浏览器根本不存副本，
   // 再引入条件请求只会增加 304 协商、缓存再验证等新的失效模式，纯属复杂度而没有收益。
   // 唯一例外是 SSE（/api/events），它必须保持 no-cache 才能在各代理下不断流，见 handleApi。
-  function json(res, status, body) {
+  function json(res, status, body, extraHeaders = null) {
     const text = JSON.stringify(body)
     res.writeHead(status, {
       ...SECURITY_HEADERS,
       "Content-Type": "application/json; charset=utf-8",
       "Content-Length": Buffer.byteLength(text),
       "Cache-Control": "no-store",
+      ...(extraHeaders || {}),
     })
     res.end(text)
   }
@@ -3603,7 +3816,183 @@ export async function startDaemon(opts = {}) {
       // 自探（陈旧 daemon.json + 探到自己健康）会被旧谓词误判成外来双开，新进程
       // 自己把自己劝退、永远起不来（见 foreignLiveDaemonInDaemonJson 注释）。
       // 老版本 hello 没有 pid 字段，探测方对缺 pid 的响应保守判冲突（升级期兼容）。
-      json(res, 200, { name: PLUGIN_NAME, version: VERSION, pid: process.pid, ready: !!engine?.ok })
+      const authEnabled = isAuthEnabled()
+      json(res, 200, {
+        name: PLUGIN_NAME,
+        version: VERSION,
+        pid: process.pid,
+        ready: !!engine?.ok,
+        authRequired: authEnabled,
+        authenticated: !authEnabled || isRequestAuthenticated(req),
+      })
+      return
+    }
+
+    // ---- 密码鉴权公开端点（/api/auth/status | login | logout） ------------------
+    if (p === "/api/auth/status" && req.method === "GET") {
+      const enabled = isAuthEnabled()
+      json(res, 200, {
+        enabled,
+        hasPassword: hasAuthPassword(),
+        authenticated: !enabled || isRequestAuthenticated(req),
+      })
+      return
+    }
+
+    if (p === "/api/auth/login" && req.method === "POST") {
+      let body
+      try {
+        body = await readBody(req)
+      } catch (e) {
+        json(res, 400, { error: `请求体不是合法 JSON：${shortErr(e)}` })
+        return
+      }
+      if (!isAuthEnabled()) {
+        json(res, 200, { ok: true, enabled: false, hasPassword: hasAuthPassword(), authenticated: true })
+        return
+      }
+      const waitSec = checkAuthRateLimit(req)
+      if (waitSec > 0) {
+        json(res, 429, { error: `密码尝试次数过多，请 ${waitSec} 秒后再试`, retryAfterSec: waitSec })
+        return
+      }
+      const pwd = typeof body?.password === "string" ? body.password : ""
+      if (!pwd) {
+        json(res, 400, { error: "请输入访问密码" })
+        return
+      }
+      if (!verifyPasswordHash(pwd, authState)) {
+        recordAuthFail(req)
+        json(res, 401, { error: "密码不正确", authRequired: true })
+        return
+      }
+      clearAuthFail(req)
+      json(
+        res,
+        200,
+        { ok: true, enabled: true, hasPassword: true, authenticated: true },
+        { "Set-Cookie": issueSessionCookieHeader(req) },
+      )
+      return
+    }
+
+    if (p === "/api/auth/logout" && req.method === "POST") {
+      const sess = sessionFromReq(req)
+      if (sess?.nonce) revokeNonce(sess.nonce)
+      const enabled = isAuthEnabled()
+      json(
+        res,
+        200,
+        { ok: true, enabled, authenticated: !enabled },
+        { "Set-Cookie": clearSessionCookieHeader(req) },
+      )
+      return
+    }
+
+    // ---- 统一密码鉴权闸门（默认关闭；开启后覆盖所有数据与写接口） ----------------
+    if (isAuthEnabled() && !isRequestAuthenticated(req)) {
+      json(res, 401, { error: "需要密码登录", authRequired: true })
+      return
+    }
+
+    if (p === "/api/auth/config" && req.method === "POST") {
+      let body
+      try {
+        body = await readBody(req)
+      } catch (e) {
+        json(res, 400, { error: `请求体不是合法 JSON：${shortErr(e)}` })
+        return
+      }
+      const wasEnabled = isAuthEnabled()
+      const wantEnabled = typeof body?.enabled === "boolean" ? body.enabled : wasEnabled
+      const curPwd = typeof body?.currentPassword === "string" ? body.currentPassword : ""
+      const newPwd = typeof body?.newPassword === "string" ? body.newPassword : ""
+      const trustedKey = hasValidDaemonKey(req)
+
+      if (newPwd && (newPwd.length < AUTH_MIN_PWD_LEN || newPwd.length > AUTH_MAX_PWD_LEN)) {
+        json(res, 400, { error: `密码长度需在 ${AUTH_MIN_PWD_LEN} 到 ${AUTH_MAX_PWD_LEN} 个字符之间` })
+        return
+      }
+
+      // 已启用鉴权时，关闭鉴权或修改密码均须先校验当前密码（本机受信任 daemon.key 除外）
+      if (wasEnabled && !trustedKey && (!wantEnabled || newPwd.length > 0)) {
+        const waitSec = checkAuthRateLimit(req)
+        if (waitSec > 0) {
+          json(res, 429, { error: `密码尝试次数过多，请 ${waitSec} 秒后再试`, retryAfterSec: waitSec })
+          return
+        }
+        if (!curPwd) {
+          json(res, 400, { error: "请输入当前密码以验证身份" })
+          return
+        }
+        if (!verifyPasswordHash(curPwd, authState)) {
+          recordAuthFail(req)
+          json(res, 401, { error: "当前密码不正确" })
+          return
+        }
+        clearAuthFail(req)
+      }
+
+      if (wantEnabled && !newPwd && !hasAuthPassword()) {
+        json(res, 400, { error: `首次开启密码鉴权请先设置密码（至少 ${AUTH_MIN_PWD_LEN} 位）` })
+        return
+      }
+
+      let changed = false
+      let rotated = false
+      if (newPwd) {
+        const hashed = hashPassword(newPwd)
+        authState.salt = hashed.salt
+        authState.hash = hashed.hash
+        authState.algo = hashed.algo
+        authState.secret = crypto.randomBytes(32).toString("hex")
+        authState.version = (authState.version || 1) + 1
+        changed = true
+        rotated = true
+      }
+      if (wantEnabled !== wasEnabled) {
+        authState.enabled = wantEnabled
+        if (wantEnabled && !rotated) {
+          authState.secret = crypto.randomBytes(32).toString("hex")
+          authState.version = (authState.version || 1) + 1
+          rotated = true
+        }
+        changed = true
+      }
+
+      if (changed) {
+        authState.updatedAt = new Date(now()).toISOString()
+        if (!saveAuthState()) {
+          json(res, 500, { error: "保存密码配置失败（state/auth.json）" })
+          return
+        }
+        log(`[auth] 密码鉴权已${authState.enabled ? "开启" : "关闭"}${newPwd ? "（密码已更新）" : ""}`)
+      }
+
+      let extraHeaders = null
+      if (isAuthEnabled()) {
+        if (rotated || !wasEnabled || !sessionFromReq(req)) {
+          extraHeaders = { "Set-Cookie": issueSessionCookieHeader(req) }
+        }
+      } else if (wasEnabled) {
+        extraHeaders = { "Set-Cookie": clearSessionCookieHeader(req) }
+      }
+
+      if (rotated || (wantEnabled && !wasEnabled)) {
+        dropSseClientsForAuthChange()
+      }
+
+      json(
+        res,
+        200,
+        {
+          ok: true,
+          enabled: isAuthEnabled(),
+          hasPassword: hasAuthPassword(),
+          authenticated: true,
+        },
+        extraHeaders,
+      )
       return
     }
 

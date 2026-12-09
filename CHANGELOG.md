@@ -1,5 +1,24 @@
 # 更新日志
 
+## 0.4.11 — 2026-12-09
+
+**新增可选访问密码鉴权（默认无密码）与看板统一设置弹窗**（closes #18）。
+
+### 新功能
+
+- **后端可选密码鉴权（`daemon.mjs`）**：
+  - 默认无密码（完全兼容原有本地免密钥体验），开启后覆盖全部业务 API、账号导入导出与 SSE 事件流（未登录一律返回 `401`）；本机携带有效 `daemon.key` 的 Magpie 插件工具客户端继续放行。
+  - 密码经 `scrypt` + 16 字节随机盐哈希后落盘至状态目录 `auth.json`（`0600` 权限，不明文存储，不泄露至 `/api/state` 或日志）。
+  - 新增 `GET /api/auth/status`、`POST /api/auth/login`、`POST /api/auth/logout`、`POST /api/auth/config` 路由；登录签发 24 小时有效期的 `HttpOnly; Path=/; SameSite=Strict`（HTTPS 自动附加 `Secure`）HMAC-SHA256 会话 Cookie；内置连续错 5 次锁定 60 秒的防爆破限流；修改密码或重开鉴权时轮换密钥、递增版本并断开旧 SSE 流，立即作废其他设备会话。
+- **顶栏设置按钮、设置弹窗与登录验证层（`dashboard/index.html`、`dashboard/style.css`、`dashboard/app.js`、`page/index.html`）**：
+  - 将看板右上角原昼夜显示切换按钮替换为齿轮设置按钮（`#settingsBtn`）。
+  - 新增与现有 Apple/macOS Sheet 风格一致的 **看板设置弹窗（`#settingsDialog`）**：集成三段式 **昼夜显示** 切换（跟随系统 / 浅色 / 深色，即时生效）与 **密码鉴权** 配置（开关访问密码、首次设密、校验当前密码改密/关闭、一键锁定并退出，右下角统一为「保存设置」）。
+  - 新增全屏居中 **访问密码验证层（`#authGate`）**，未登录时隐藏主界面；忘记密码重置指引（删除状态目录中的 `auth.json` 并重启守护进程）放置在 Magpie 插件入口卡（`page/index.html`）中。
+
+### 自查
+
+- 全量测试 **731** 项用例（88 suites）全部通过（新增 `tests-shell/password-auth.test.mjs`，同步更新 `tests-shell/account-routes.test.mjs`）及 NAS Magpie 容器 Bun 运行时实机鉴权验证。
+
 ## 0.4.10 — 2026-12-07
 
 **修复 Magpie 桌面端（Windows Wails v3 / WebView2）经 `wails.localhost` 打开看板被 Host 白名单 403 拦截的问题**（closes #17）。

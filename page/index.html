@@ -63,8 +63,9 @@
 
       <div class="wb-dash-actions">
         <p class="wb-hint" id="dashHint">
-          全部接口无鉴权，靠网络边界保护：守护进程默认只绑 <code>127.0.0.1</code>。
-          改绑 <code>0.0.0.0</code> 后同网段任何人都能触发任务或导出含凭据文件，不用时请关闭端口转发。
+          看板默认无密码，可在看板右上角「设置」中开启密码鉴权；守护进程默认只绑 <code>127.0.0.1</code>。
+          改绑 <code>0.0.0.0</code> 对外暴露时，建议开启访问密码或通过 SSH 隧道访问。
+          忘记密码时，删除状态目录中的 <code>auth.json</code> 并重启守护进程即可恢复无密码状态。
         </p>
         <p class="wb-hint" id="tunnelHint" hidden>
           SSH 隧道映射后仍可用 <code id="tunnelUrl">127.0.0.1:4390</code> 打开看板，无需改
@@ -147,7 +148,7 @@
     </section>
 
     <footer class="wb-foot">
-      <span class="wb-mono" id="wbVersion">v0.4.10</span>
+      <span class="wb-mono" id="wbVersion">v0.4.11</span>
       <span>纯本地守护进程 · 数据不出本机 · token 永不出现在页面</span>
     </footer>
   </main>

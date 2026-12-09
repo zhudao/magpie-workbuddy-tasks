@@ -190,6 +190,7 @@ const LS_THEME = "wbt.theme"; // 主题：localStorage 持久化
 export const state = {
   hello: null,
   helloBusy: false, // /api/hello 首次拉取中（防并发；拿到后不再重复请求）
+  auth: { enabled: false, hasPassword: false, authenticated: true, locked: false, busy: false },
   conn: "checking", // checking | online | down | stopped
   feed: "idle", // sse | poll | idle
   data: null, // 最近一次 /api/state
@@ -415,7 +416,12 @@ async function apiOnce(path, { method = "GET", body, params } = {}) {
   } catch {
     data = null;
   }
-  if (!res.ok) throw new ApiError(res.status, data);
+  if (!res.ok) {
+    if (res.status === 401 && data?.authRequired && path !== "api/auth/login") {
+      showAuthGate(data?.error && data.error !== "需要密码登录" ? data.error : "访问受密码保护，请输入密码登录");
+    }
+    throw new ApiError(res.status, data);
+  }
   return data;
 }
 
@@ -465,6 +471,7 @@ export function humanizeApiErr(text, hint) {
 // 把异常翻译成人话（后端给的中文原样透出，绝不显示堆栈）
 function humanErr(e, prefix = "操作失败") {
   if (e instanceof ApiError) {
+    if (e.status === 401 && e.data?.authRequired) return;
     if (e.status === 409) {
       toast("已有批量任务在跑：同一时刻只允许一个 job。等它结束，或先点「停止当前任务」。", "warn", 7000);
       return;
@@ -481,11 +488,15 @@ function humanErr(e, prefix = "操作失败") {
   toast(`${prefix}：${humanizeApiErr(e && e.message ? e.message : String(e))}`, "warn", 8000);
 }
 
-// ---- 主题（默认跟随系统；显式选择持久化到 localStorage） -----------------------------
+// ---- 主题（默认跟随系统；显式选择持久化到 localStorage，在设置弹窗中切换） ----------------
+
+const THEME_MODES = ["auto", "light", "dark"];
+const THEME_NAMES = { auto: "跟随系统", light: "浅色", dark: "深色" };
 
 function themePref() {
   try {
-    return localStorage.getItem(LS_THEME) || "auto";
+    const v = localStorage.getItem(LS_THEME) || "auto";
+    return THEME_MODES.includes(v) ? v : "auto";
   } catch {
     return "auto";
   }
@@ -495,25 +506,379 @@ function applyTheme() {
   const root = document.documentElement;
   if (p === "auto") root.removeAttribute("data-theme");
   else root.setAttribute("data-theme", p);
-  const name = p === "auto" ? "跟随系统" : p === "dark" ? "深色" : "浅色";
-  const glyph = $("#themeGlyph");
-  const label = $("#themeLabel");
-  const btn = $("#themeBtn");
-  if (glyph) glyph.textContent = p === "auto" ? "◐" : p === "dark" ? "☾" : "☀";
-  if (label) label.textContent = `主题：${name}`;
-  if (btn) {
-    btn.title = `主题：${name}（点击切换）`;
-    btn.setAttribute("aria-label", `切换主题，当前${name}`);
+  const name = THEME_NAMES[p] || "跟随系统";
+  const meta = $("#settingsThemeMeta");
+  if (meta) meta.textContent = name;
+  for (const input of $$('input[name="themeMode"]')) {
+    input.checked = input.value === p;
   }
   catRunner?.refreshTheme();
 }
-function cycleTheme() {
-  const order = ["auto", "light", "dark"];
-  const next = order[(order.indexOf(themePref()) + 1) % order.length];
+function setTheme(mode) {
+  const next = THEME_MODES.includes(mode) ? mode : "auto";
   try {
     localStorage.setItem(LS_THEME, next);
   } catch {}
   applyTheme();
+}
+
+// ---- 访问密码鉴权与设置弹窗（Issue #18：默认无密码，在设置弹窗中按需开启/修改） ---------------
+
+function updateFooterAuthNote() {
+  const note = $("#footAuthNote");
+  if (!note) return;
+  note.textContent = state.auth.enabled
+    ? "已开启密码鉴权：访问看板与全部 HTTP 接口均需密码登录（可在右上角「设置」中修改密码、关闭或锁定退出）。"
+    : "本看板默认无密码，可在右上角「设置」中开启密码鉴权；守护进程默认只绑 127.0.0.1，对外暴露时请开启密码保护或使用 SSH 隧道。";
+}
+
+function setAuthLoginErr(msg) {
+  const box = $("#authLoginErr");
+  if (!box) return;
+  const text = String(msg ?? "").trim();
+  box.textContent = text;
+  box.hidden = !text;
+}
+
+function setAuthConfigMsg(msg, kind = "warn") {
+  const box = $("#authConfigMsg");
+  if (!box) return;
+  const text = String(msg ?? "").trim();
+  box.textContent = text;
+  box.className = `callout auth-msg ${kind === "ok" ? "callout-ok" : "callout-warn"}`;
+  box.hidden = !text;
+}
+
+function showAuthGate(msg = "") {
+  state.auth.locked = true;
+  state.auth.authenticated = false;
+  state.auth.enabled = true;
+  disconnectSSE();
+  stopPolling();
+  if (state.jobTimer) {
+    clearInterval(state.jobTimer);
+    state.jobTimer = 0;
+  }
+  if (state.elapsedTimer) {
+    clearInterval(state.elapsedTimer);
+    state.elapsedTimer = 0;
+  }
+  state.data = null;
+  state.history.rows = [];
+  for (const id of ["#settingsDialog", "#creditsDialog", "#cmdDialog"]) {
+    const dlg = $(id);
+    if (dlg?.open) {
+      try { dlg.close(); } catch {}
+    }
+  }
+  document.body.classList.add("is-locked");
+  const gate = $("#authGate");
+  if (gate) gate.hidden = false;
+  setAuthLoginErr(msg);
+  const input = $("#authLoginPwd");
+  if (input) {
+    input.value = "";
+    setTimeout(() => {
+      try { input.focus(); } catch {}
+    }, 20);
+  }
+}
+
+function hideAuthGate() {
+  state.auth.locked = false;
+  state.auth.authenticated = true;
+  document.body.classList.remove("is-locked");
+  const gate = $("#authGate");
+  if (gate) gate.hidden = true;
+  setAuthLoginErr("");
+  const input = $("#authLoginPwd");
+  if (input) input.value = "";
+}
+
+function syncSettingsDialogUI() {
+  const curEnabled = !!state.auth.enabled;
+  const hasPwd = !!state.auth.hasPassword;
+  const toggle = $("#authEnabledToggle");
+  const wantEnabled = toggle ? !!toggle.checked : curEnabled;
+
+  const pill = $("#settingsAuthPill");
+  if (pill) {
+    pill.className = curEnabled ? "pill pill-ok" : "pill pill-quiet";
+    pill.textContent = curEnabled ? "已开启密码" : "未开启密码";
+  }
+  const meta = $("#settingsAuthMeta");
+  if (meta) {
+    meta.textContent = curEnabled ? "当前已开启" : hasPwd ? "已关闭（保留历史密码）" : "默认关闭";
+  }
+
+  const logoutBtn = $("#authLogoutBtn");
+  if (logoutBtn) logoutBtn.hidden = !curEnabled;
+
+  const showCurrent = curEnabled;
+  const showNew = wantEnabled;
+  const wrap = $("#authFieldsWrap");
+  if (wrap) wrap.hidden = !showCurrent && !showNew;
+
+  const curRow = $("#authCurrentRow");
+  if (curRow) curRow.hidden = !showCurrent;
+  const newRow = $("#authNewRow");
+  if (newRow) newRow.hidden = !showNew;
+  const confirmRow = $("#authConfirmRow");
+  if (confirmRow) confirmRow.hidden = !showNew;
+
+  const curInput = $("#authCurrentPwd");
+  if (curInput) {
+    curInput.placeholder = wantEnabled ? "修改密码时需输入当前密码" : "关闭密码鉴权需输入当前密码";
+  }
+  const newLabel = $("#authNewPwdLabel");
+  const newInput = $("#authNewPwd");
+  if (newLabel && newInput) {
+    if (!hasPwd) {
+      newLabel.textContent = "设置密码";
+      newInput.placeholder = "至少 4 位字符";
+    } else if (curEnabled) {
+      newLabel.textContent = "修改密码";
+      newInput.placeholder = "输入新密码（至少 4 位）";
+    } else {
+      newLabel.textContent = "新密码（可选）";
+      newInput.placeholder = "留空则复用原密码，或输入新密码（至少 4 位）";
+    }
+  }
+
+  const saveBtn = $("#authSaveBtn");
+  if (saveBtn && !state.auth.busy) {
+    saveBtn.textContent = "保存设置";
+  }
+  updateFooterAuthNote();
+}
+
+async function openSettingsDialog() {
+  const dlg = $("#settingsDialog");
+  if (!dlg) return;
+  applyTheme();
+  setAuthConfigMsg("");
+  for (const id of ["#authCurrentPwd", "#authNewPwd", "#authConfirmPwd"]) {
+    const elInput = $(id);
+    if (elInput) elInput.value = "";
+  }
+  // 打开弹窗前同步服务端最新鉴权状态（老版本守护进程无此接口时静默沿用当前态）
+  try {
+    const st = await api("api/auth/status");
+    if (st && typeof st === "object") {
+      state.auth.enabled = !!st.enabled;
+      state.auth.hasPassword = !!st.hasPassword;
+      state.auth.authenticated = st.authenticated !== false;
+      if (state.auth.enabled && !state.auth.authenticated) {
+        showAuthGate("登录状态已失效，请重新输入访问密码");
+        return;
+      }
+    }
+  } catch {}
+  const toggle = $("#authEnabledToggle");
+  if (toggle) toggle.checked = !!state.auth.enabled;
+  syncSettingsDialogUI();
+  if (!dlg.open) {
+    try { dlg.showModal(); } catch {}
+  }
+}
+
+function closeSettingsDialog() {
+  const dlg = $("#settingsDialog");
+  if (dlg?.open) dlg.close();
+}
+
+async function submitAuthLogin(ev) {
+  if (ev) ev.preventDefault();
+  if (state.auth.busy) return;
+  const input = $("#authLoginPwd");
+  const btn = $("#authLoginBtn");
+  const password = input ? input.value : "";
+  if (!password) {
+    setAuthLoginErr("请输入访问密码");
+    input?.focus();
+    return;
+  }
+  state.auth.busy = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "验证中…";
+  }
+  setAuthLoginErr("");
+  try {
+    const r = await api("api/auth/login", { method: "POST", body: { password } });
+    state.auth.enabled = !!r?.enabled;
+    state.auth.hasPassword = !!r?.hasPassword;
+    state.auth.authenticated = true;
+    if (state.hello) {
+      state.hello.authRequired = state.auth.enabled;
+      state.hello.authenticated = true;
+    }
+    hideAuthGate();
+    updateFooterAuthNote();
+    state.conn = "checking";
+    await loadState();
+    if (state.conn === "online") {
+      connectSSE();
+      loadHistory();
+    }
+    toast("密码验证通过，欢迎使用 WorkBuddy 任务看板。");
+  } catch (e) {
+    const msg = e instanceof ApiError ? humanizeApiErr(e.message, e.data?.hint) : (e?.message || "验证失败");
+    setAuthLoginErr(msg);
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  } finally {
+    state.auth.busy = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "解锁进入看板";
+    }
+  }
+}
+
+async function saveAuthConfig(ev) {
+  if (ev) ev.preventDefault();
+  if (state.auth.busy) return;
+  const toggle = $("#authEnabledToggle");
+  const curInput = $("#authCurrentPwd");
+  const newInput = $("#authNewPwd");
+  const confirmInput = $("#authConfirmPwd");
+  const saveBtn = $("#authSaveBtn");
+
+  const wantEnabled = !!toggle?.checked;
+  const curEnabled = !!state.auth.enabled;
+  const hasPwd = !!state.auth.hasPassword;
+  const currentPassword = curInput ? curInput.value : "";
+  const newPassword = newInput ? newInput.value : "";
+  const confirmPassword = confirmInput ? confirmInput.value : "";
+
+  setAuthConfigMsg("");
+
+  if (!curEnabled && !wantEnabled) {
+    setAuthConfigMsg("当前未开启密码鉴权，无需保存。", "ok");
+    return;
+  }
+  if (curEnabled && wantEnabled && !newPassword) {
+    setAuthConfigMsg("密码鉴权已处于开启状态；如需修改密码，请输入新密码。", "warn");
+    newInput?.focus();
+    return;
+  }
+  if (newPassword) {
+    if (newPassword.length < 4 || newPassword.length > 128) {
+      setAuthConfigMsg("密码长度需在 4 到 128 个字符之间。", "warn");
+      newInput?.focus();
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setAuthConfigMsg("两次输入的密码不一致，请重新确认。", "warn");
+      confirmInput?.focus();
+      return;
+    }
+  }
+  if (!curEnabled && wantEnabled && !hasPwd && !newPassword) {
+    setAuthConfigMsg("首次开启密码鉴权，请先设置至少 4 位密码。", "warn");
+    newInput?.focus();
+    return;
+  }
+  if (curEnabled && (!wantEnabled || newPassword) && !currentPassword) {
+    setAuthConfigMsg("请输入当前密码以验证身份。", "warn");
+    curInput?.focus();
+    return;
+  }
+
+  state.auth.busy = true;
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = "保存中…";
+  }
+  try {
+    const body = { enabled: wantEnabled };
+    if (currentPassword) body.currentPassword = currentPassword;
+    if (newPassword) body.newPassword = newPassword;
+    const r = await api("api/auth/config", { method: "POST", body });
+    state.auth.enabled = !!r?.enabled;
+    state.auth.hasPassword = !!r?.hasPassword;
+    state.auth.authenticated = true;
+    if (state.hello) {
+      state.hello.authRequired = state.auth.enabled;
+      state.hello.authenticated = true;
+    }
+    if (toggle) toggle.checked = state.auth.enabled;
+    for (const elInput of [curInput, newInput, confirmInput]) {
+      if (elInput) elInput.value = "";
+    }
+    const doneMsg = !state.auth.enabled
+      ? "已关闭密码鉴权，恢复默认无密码访问。"
+      : !curEnabled
+        ? "已开启密码鉴权，当前浏览器已自动保持登录状态。"
+        : "访问密码已更新，其他设备需使用新密码重新登录。";
+    setAuthConfigMsg(doneMsg, "ok");
+    toast(doneMsg);
+    if (state.conn === "online") connectSSE();
+  } catch (e) {
+    const msg = e instanceof ApiError ? humanizeApiErr(e.message, e.data?.hint) : (e?.message || "保存失败");
+    setAuthConfigMsg(msg, "warn");
+  } finally {
+    state.auth.busy = false;
+    if (saveBtn) saveBtn.disabled = false;
+    syncSettingsDialogUI();
+  }
+}
+
+async function logoutAuth() {
+  if (state.auth.busy) return;
+  state.auth.busy = true;
+  try {
+    await api("api/auth/logout", { method: "POST" });
+  } catch {}
+  state.auth.busy = false;
+  closeSettingsDialog();
+  if (state.auth.enabled) {
+    showAuthGate("已退出登录，请输入访问密码重新进入看板。");
+  }
+}
+
+async function handleAuthChangedSSE() {
+  try {
+    const st = await api("api/auth/status");
+    if (st && typeof st === "object") {
+      state.auth.enabled = !!st.enabled;
+      state.auth.hasPassword = !!st.hasPassword;
+      state.auth.authenticated = st.authenticated !== false;
+      updateFooterAuthNote();
+      if (state.auth.enabled && !state.auth.authenticated) {
+        showAuthGate("密码配置已变更，请使用新密码重新登录。");
+        return;
+      }
+      if (state.conn === "online") connectSSE();
+    }
+  } catch {}
+}
+
+function wireSettingsDialog() {
+  const dlg = $("#settingsDialog");
+  if (!dlg) return;
+  $("#settingsBtn")?.addEventListener("click", openSettingsDialog);
+  $("#settingsCloseBtn")?.addEventListener("click", closeSettingsDialog);
+  $("#settingsDoneBtn")?.addEventListener("click", closeSettingsDialog);
+  for (const input of $$('input[name="themeMode"]')) {
+    input.addEventListener("change", () => {
+      if (input.checked) setTheme(input.value);
+    });
+  }
+  $("#authEnabledToggle")?.addEventListener("change", () => {
+    setAuthConfigMsg("");
+    syncSettingsDialogUI();
+  });
+  $("#authConfigForm")?.addEventListener("submit", saveAuthConfig);
+  $("#authLogoutBtn")?.addEventListener("click", logoutAuth);
+  $("#authLoginForm")?.addEventListener("submit", submitAuthLogin);
+  // 点击弹窗外部遮罩关闭
+  dlg.addEventListener("click", (ev) => {
+    if (ev.target === dlg) closeSettingsDialog();
+  });
 }
 
 // ---- Toast -----------------------------------------------------------------------------
@@ -5253,6 +5618,9 @@ async function exportAccounts(btn) {
       try {
         data = await res.json();
       } catch {}
+      if (res.status === 401 && data?.authRequired) {
+        showAuthGate(data?.error && data.error !== "需要密码登录" ? data.error : "登录状态已失效，请重新输入访问密码");
+      }
       throw new ApiError(res.status, data);
     }
     return res;
@@ -5966,7 +6334,7 @@ function renderHistory() {
 // ---- SSE + 轮询回退 ------------------------------------------------------------------------------
 
 function startPolling() {
-  if (state.pollTimer) return;
+  if (state.pollTimer || state.auth.locked) return;
   state.pollTimer = setInterval(() => {
     loadState({ quiet: true });
     // /api/hello 只在启动探一次；失败后按这个既有轮询节奏（3s）重试，绝不为版本检查另开快循环。
@@ -6006,8 +6374,8 @@ function disconnectSSE() {
 
 function connectSSE() {
   disconnectSSE();
-  if (state.conn === "stopped") return;
-  // 守护进程无鉴权：SSE 地址不带任何鉴权参数。
+  if (state.conn === "stopped" || state.auth.locked) return;
+  // 已开启密码鉴权时由浏览器自动附带同源 HttpOnly 会话 Cookie，URL 不拼任何凭据。
   const url = new URL("api/events", location.href);
   let es;
   try {
@@ -6094,6 +6462,10 @@ function handleSSE(evt) {
     }
     return;
   }
+  if (evt.kind === "auth" && evt.event === "changed") {
+    handleAuthChangedSSE();
+    return;
+  }
   if (evt.kind === "accounts") {
     // daemon 的账号变更广播（导入写入 / 重扫）：账号列表走只读 state 重拉
     if (evt.event === "import") {
@@ -6145,6 +6517,11 @@ async function loadState({ quiet = false } = {}) {
   try {
     const d = await api("api/state");
     state.data = d;
+    if (d?.auth && typeof d.auth === "object") {
+      state.auth.enabled = !!d.auth.enabled;
+      state.auth.hasPassword = !!d.auth.hasPassword;
+      updateFooterAuthNote();
+    }
     // 老后端/后端并行实现期间 /api/state 可能暂时没带 credits：用本地已查到的值兜底，
     // 避免 3s 轮询把刚查到的余额刷回「未查询」。
     for (const a of Array.isArray(d?.accounts) ? d.accounts : []) {
@@ -6203,7 +6580,7 @@ async function stopDaemon() {
 // ---- 初始化 ------------------------------------------------------------------------------------
 
 function wireStatic() {
-  $("#themeBtn").addEventListener("click", cycleTheme);
+  wireSettingsDialog();
   $("#daemonStopBtn").addEventListener("click", stopDaemon);
   $("#daemonStartBtn").addEventListener("click", () => $("#cmdDialog").showModal());
   $("#cmdCopyBtn").addEventListener("click", async () => {
@@ -6275,7 +6652,6 @@ async function ensureHello() {
 
 async function boot() {
   renderTop();
-  // 守护进程无鉴权：首屏直接渲染，hello / state / history / SSE 都不需要任何凭据。
   const helloErr = await ensureHello();
   if (helloErr && helloErr.network) {
     state.conn = "down";
@@ -6291,6 +6667,17 @@ async function boot() {
       ),
     );
     return;
+  }
+  // 密码鉴权检查：默认无密码（authRequired=false）；开启且未登录时直接展示锁屏验证层。
+  if (state.hello && typeof state.hello.authRequired === "boolean") {
+    state.auth.enabled = state.hello.authRequired;
+    state.auth.hasPassword = state.hello.authRequired;
+    state.auth.authenticated = state.hello.authenticated !== false;
+    updateFooterAuthNote();
+    if (state.auth.enabled && !state.auth.authenticated) {
+      showAuthGate("");
+      return;
+    }
   }
   // 其余错误（含 hello 暂时拿不到）：继续读 state，让它把话说全
   if (state.conn !== "stopped") state.conn = "checking";
