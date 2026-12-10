@@ -101,6 +101,7 @@ describe("路由登记表（单一真相：routeNeedsKey 恒 false / API_ROUTE_A
     const registered = API_ROUTE_AUTH.map((r) => `${r.method} ${r.path.split("?")[0]}`).sort()
     assert.deepEqual(registered, [
       "GET /api/accounts/export",
+      "GET /api/auth/status",
       "GET /api/campaign",
       "GET /api/credits",
       "GET /api/events",
@@ -115,6 +116,9 @@ describe("路由登记表（单一真相：routeNeedsKey 恒 false / API_ROUTE_A
       "POST /api/accounts",
       "POST /api/accounts/export",
       "POST /api/accounts/import",
+      "POST /api/auth/config",
+      "POST /api/auth/login",
+      "POST /api/auth/logout",
       "POST /api/campaign/claim",
       "POST /api/campaign/run",
       "POST /api/checkin",
