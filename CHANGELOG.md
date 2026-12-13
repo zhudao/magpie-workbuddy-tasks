@@ -1,5 +1,37 @@
 # 更新日志
 
+## 0.4.12 — 2026-12-13
+
+**修复非 `127.0.0.1` 监听地址下每 30 秒重复拉起守护进程触发 OOM 的致命问题（closes #19），并同步国内版任务解锁、状态预检与 `5.12.3` 指纹升级**。
+
+### 修（生命周期与稳定性，#19）
+
+- **全链路按实际绑定 `host` 探测与通信（`lifecycle.mjs`、`daemon.mjs`、`index.mjs`）**：
+  - 新增 `probeHostFor`、`probeHostsFor`、`formatHttpHost`、`daemonUrl`：`0.0.0.0` 映射 `127.0.0.1`，`::` 依次探测 `::1` 与 `127.0.0.1`，IPv6 字面量按 RFC 3986 加方括号，具体非回环地址（如 Docker 网桥 `172.18.0.1`）直接使用真实 `host`。
+  - 修复 `ensureDaemon` 复用探活与启动轮询、`daemon.mjs` 启动前重复检查与 `foreignLiveDaemonInDaemonJson()`、`shutdownDaemon` 以及 `makeDaemonClient` 全程硬编码 `127.0.0.1` 的缺陷——此前配置具体非回环 `listenAddress` 时每 30s 探活失败就会无限 spawn 新进程且互不退让，耗尽 `4390–4399` 后跌落随机端口直至 OOM。
+- **退场彻底性与巡检退避（`daemon.mjs`、`index.mjs`、`lifecycle.mjs`）**：
+  - `shutdown()` 调用 `server.closeIdleConnections?.()` 并在 1s 兜底强拆连接；独立进程（`isMain`）在 `whenStopped` 兑现后显式 `process.exit(0)`，杜绝残留 keep-alive 连接导致旧进程悬空。
+  - 宿主 30s 巡检由固定 `setInterval` 改为指数退避（`30s → 60s → 120s → 240s → 300s`），后台启动预算恢复默认 8s，并在下次重拉前按 `/proc/<pid>/cmdline` 校验并清理上次超时未就绪的自拉起进程（`staleSpawnPid`）。
+
+### 新功能与任务引擎升级
+
+- **国内版任务解锁与状态同步（`engine/constants.mjs`、`engine/taskkind.mjs`、`engine/tasks.mjs`）**：
+  - 解锁 `Buddy_App_QQ`（「企鹅教师助手」）：从 `DESKTOP_ONLY_TASKS` 移除，统一为 `5.12.3` 桌面指纹（`elementId`/`elementName` 对齐 `cb_y5Dy46tPQGGWtueMxXbe`、`isFirstPage: true`），走 `DESKTOP_UA_CN` 上报。
+  - 收录 `wb_finder_follow`（`unforgeable: true`）；`runGrowthTasks` 对未完成的 `wb_wechat_oa_subscribe_task` / `wb_finder_follow` 先调用 `GET /v2/activity/growth/subscribe-task/status` 同步服务端状态，已关注即走 `claimOnly` 自动领奖。
+  - `deriveExpertIdFromJumpUrl` 兼容 `expertId=` 与 `expert_id=`；对未收录且无直链的 `expert_use_*` 新增 `searchMarketExpert` 调用 `POST /v2/operation-platform/market/expert/list` 按标题检索真实 `ex_...`。
+- **连登预检与盲盒空账号兜底（`engine/streak.mjs`、`engine/buddy.mjs`）**：
+  - `runStreakSteward` 领取活动补偿前先预检 `POST /billing/meter/compensation-status`（仅 `active && !claimed && credit_num > 0` 才调用领取，兼容老桩 `404`）；`fetchStreakState` 补 `GET /v2/activity/growth/redeem/summary` 回退。
+  - `runBuddyOpen` 在 `travel/status` 缺失 `state` 且无 `buddy_id` 时复查 `/activity/growth/buddy/info`，确认空账号后放行开盒。
+- **活动 App 云端对话可选开关 `campaignApp`（默认关闭，`engine/campaign.mjs`、`engine/runner.mjs`、`daemon.mjs`、`index.mjs`、`dashboard/*`）**：
+  - 显式开启后才对 `campaign_*` App 任务发起 `WorkBuddyApp/2.8.0` 云端对话触发，对 `boxUrl` 严格校验腾讯/WorkBuddy HTTPS 白名单（`isAllowedAppBoxUrl`）并等待 `stopReason: "end_turn"`；默认保持关闭（只提示）。
+- **协议抗回滚与指纹升级（`engine/miniprogram.mjs`、`engine/constants.mjs`、`engine/tasks.mjs`）**：
+  - `Sequential_Tasks_3` / `Sequential_Tasks_6` 改为按 `MP_CHAT_PACE_MS`（45s）逐条上报并支持 `AbortController` 中止。
+  - `DESKTOP_VERSION_CN` / `DESKTOP_UA_CN` / `WEB_UA` 统一升至 `5.12.3`；`Sequential_Tasks_7` 标记 `desktopChain: true`，按 `deskplaybook`（6 条 `richmeow` + `playbook_cta_click` + `playbook_prompt_send`）走桌面指纹上报。
+
+### 自查
+
+- 全量测试 **748** 项用例（91 suites）全部通过（新增 `tests-shell/issue19-nonloopback-daemon-reuse.test.mjs`，更新 `tests/campaign.test.mjs`、`tests/events.test.mjs`、`tests/identity.test.mjs`、`tests/miniprogram.test.mjs`、`tests/pipeline.test.mjs`、`tests/streak.test.mjs`、`tests/buddy.test.mjs`、`tests/taskkind.test.mjs`、`tests/template-scenes.test.mjs`、`tests-shell/campaign-routes.test.mjs`），并在 NAS Magpie 容器 `magpie-bun 1.4.5` 实机通过非回环 IP（`172.31.0.2`）复用/双开拦截/keep-alive 退场及真实接口联调验证。
+
 ## 0.4.11 — 2026-12-09
 
 **新增可选访问密码鉴权（默认无密码）与看板统一设置弹窗**（closes #18）。

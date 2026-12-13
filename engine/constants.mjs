@@ -20,15 +20,20 @@ export const CN_CHAT_DOMAIN = "copilot.tencent.com";
 export const CHAT_FALLBACK_BASE = "https://www.workbuddy.cn";
 
 // ---- 出站身分（wb_identity.DESKTOP_UA_CN 等）-------------------------------
-// 国内版桌面端：2026-10-18 两区桌面端实跑（Go 版抓包记录）为 5.8.3、内置 CLI
-// 2.161.0；第二段按国内版是 WorkBuddy（国际版是 workbuddy-ai）。
-export const DESKTOP_VERSION_CN = "5.8.3";
-export const DESKTOP_UA_CN = "WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0";
+// 国内版桌面端：2026-12 对照 WorkBuddy CN 5.12.3、内置 CLI 2.181.0；
+// 第二段按国内版是 WorkBuddy（国际版是 workbuddy-ai）。
+export const DESKTOP_VERSION_CN = "5.12.3";
+export const DESKTOP_UA_CN = "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0";
+export const DESKTOP_COMMIT_CN = "ecf7b820832c1ea9d8139651012fe64f67514636";
+export const DESKTOP_RELEASE_DATE_CN = 1796233767233;
+// 小程序多次对话任务（Sequential_Tasks_3 / Sequential_Tasks_6）单条上报节流间隔：
+// 避免 5/10 条一次性打包被风控回滚（claim 400）。
+export const MP_CHAT_PACE_MS = 45000;
 // billing 头的 UA（REALM_CONFIGS["cn"].billing_ua）。
 export const BILLING_UA_CN = `WorkBuddy/${DESKTOP_VERSION_CN}`;
-// 领奖 web 回退的浏览器 UA（wb_tasks.WEB_UA）。
+// 领奖 web 回退的浏览器 UA（Electron 37 / Chromium 138.0.7204.251）。
 export const WEB_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.12.3 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36";
 
 // ---- 刷新 ------------------------------------------------------------------
 // 刷新端点路径。占位符 /v2/plugin/auth/token 是 hub / magpie 双方都在用的字面
@@ -115,7 +120,7 @@ export const TASK_SPECS = {
   },
   // PC 灵感功能（web 侧的 Sequential_Tasks 系列成员）：playbook 双事件链
   //（cta_click + prompt_send，见 tasks.buildEvent 的 "playbook" 分支）。
-  Sequential_Tasks_7: { kind: "playbook", target: 1, reward: 100, name: "PC灵感功能" },
+  Sequential_Tasks_7: { kind: "playbook", desktopChain: true, target: 1, reward: 100, name: "PC灵感功能" },
   // 专家活动任务 ×4（CONTRACT §10.6，hub TASK_SPECS 新增项）：expert 钉死**上游
   // 真实 id** —— 上游按 (eventCode, id) 去重，id 不对进度永远不动。上游没下发
   // 这些 code 时零副作用（只多四条 spec 表项）。
@@ -143,6 +148,11 @@ export const TASK_SPECS = {
     unforgeable: true, reward: 100,
     reason: "需在微信关注「腾讯 WorkBuddy」公众号满 24 小时",
     name: "关注官方公众号",
+  },
+  wb_finder_follow: {
+    unforgeable: true, reward: 100,
+    reason: "需在微信关注「腾讯 WorkBuddy」官方视频号",
+    name: "关注官方视频号",
   },
   Expert_Philanthropy: { unforgeable: true, reason: "真实捐款动作", reward: 0, name: "公益爱心捐赠" },
   // 分享一个技能给好友（CONTRACT §11.2，hub 8eede085 把原「不可自动化」结论作废）：
@@ -192,10 +202,8 @@ export const TEMPLATE_POLL_GAP_MS = 2000;
 //（agent_task_created → … → agent_task_completed）可以点亮，见 tasks.buildEvent
 // 的 kind:"richmeow" 分支。
 // Buddy_App 也已移出：connoryang 的 5 连（buddyapp_*）+ 桌面指纹在 2026-11-06
-// 本机实测可推进 0→1 并领奖；Buddy_App_QQ 先保留 desktop-only（同一链但未单独实测）。
-export const DESKTOP_ONLY_TASKS = {
-  Buddy_App_QQ: "在桌面端「发现应用」进入「企鹅教师助手」",
-};
+// Buddy_App / Buddy_App_QQ 均已切至 5.12.3 桌面 5 连埋点（见 tasks.mjs buildEvent "buddy5"）。
+export const DESKTOP_ONLY_TASKS = {};
 
 // Library_read（浏览资料库）的点亮事件（wb_tasks.report_web_library 同源）：
 // 打开资料库介绍文档后，web 端向 web 域 /v2/report 发一条 web_element_click。

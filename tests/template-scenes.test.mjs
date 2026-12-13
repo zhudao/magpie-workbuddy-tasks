@@ -224,7 +224,7 @@ test("template-scenes：按缺口逐组上报（真实场景轮转），服务�
   // 上报走桌面头族（chat 域 /v2/report + 桌面 UA）
   const report = stub.reports[0];
   assert.equal(report.host, "copilot.tencent.com");
-  assert.equal(report.headers["User-Agent"], "WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0");
+  assert.equal(report.headers["User-Agent"], "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0");
   assert.equal(report.headers["X-Domain"], "copilot.tencent.com");
   assert.equal(report.headers["X-Product"], "SaaS");
   // 领奖在服务端确认之后（stub 在第 5 组才 completed）

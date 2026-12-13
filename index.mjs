@@ -27,11 +27,14 @@ import {
   DEFAULT_PORT,
   bindHint,
   daemonKey,
+  daemonUrl,
   ensureDaemon,
+  formatHttpHost,
   interpreter,
   normalizePort,
   pidAlive,
   probeDaemon,
+  probeHostFor,
   readControl,
   readDaemonInfo,
   registerExitHooks,
@@ -41,7 +44,7 @@ import {
   writeControl,
 } from "./lifecycle.mjs"
 
-const VERSION = "0.4.11"
+const VERSION = "0.4.12"
 const TOOL_PREFIX = "workbuddy_tasks" // 契约 §6 的工具名前缀（magpie 还会加上插件短名前缀）
 
 // 本文件自己的目录（daemon.mjs 与它同目录）
@@ -57,6 +60,16 @@ function hereDir() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const short = (e) => String(e?.message ?? e).slice(0, 180)
+const WATCHDOG_BASE_MS = 30_000
+const WATCHDOG_MAX_MS = 300_000
+
+// 巡检失败退避（issue #19）：正常每 30s 轻量探活；连续失败时 60s → 120s → 240s → 300s
+// 退避，避免异常环境（端口/防火墙/磁盘慢）下每 30s 无限重试拉起。
+function watchdogDelayMs(consecutiveFailures) {
+  const n = Math.max(0, Number(consecutiveFailures) || 0)
+  if (n <= 0) return WATCHDOG_BASE_MS
+  return Math.min(WATCHDOG_MAX_MS, WATCHDOG_BASE_MS * (2 ** Math.min(n, 4)))
+}
 
 // ---- 守护进程 HTTP 客户端（工具共用） --------------------------------------
 
@@ -65,7 +78,7 @@ function makeDaemonClient(getInfo, recoverInfo = null) {
     const signals = [AbortSignal.timeout(timeoutMs)]
     if (extraSignal) signals.push(extraSignal)
     const signal = typeof AbortSignal.any === "function" ? AbortSignal.any(signals) : signals[0]
-    return fetch(`http://127.0.0.1:${info.port}${path}`, {
+    return fetch(daemonUrl(info, path), {
       method,
       // Bearer 头兼容保留：免密钥口径下 daemon 不校验任何密钥（routeNeedsKey 恒
       // false），带上它只为与老版本 daemon（仍设密钥门禁）平滑共存。
@@ -298,6 +311,8 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
   // 不开时把实际端口填进插件选项 port（或用 dashboardUrl 给完整地址）即可对齐。
   let ensuring = null
   let lastInfo = null
+  let lastUnreadyPid = null
+  let consecutiveWatchdogFailures = 0
   const ensureOnce = (budgetMs, quiet = false) => {
     if (ensuring) return ensuring
     ensuring = ensureDaemon({
@@ -308,10 +323,23 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
       addr: listenAddress,
       port: portOpt,
       version: VERSION,
+      staleSpawnPid: lastUnreadyPid,
     })
       .then((r) => {
-        if (r?.info) lastInfo = r.info
-        else if (r?.off) lastInfo = null
+        if (r?.info && !r?.error) {
+          lastInfo = r.info
+          lastUnreadyPid = null
+          consecutiveWatchdogFailures = 0
+        } else if (r?.off) {
+          lastInfo = null
+          lastUnreadyPid = null
+          consecutiveWatchdogFailures = 0
+        } else {
+          lastInfo = null
+          if (r?.spawnedPid) lastUnreadyPid = r.spawnedPid
+          else if (r?.info) lastUnreadyPid = null
+          consecutiveWatchdogFailures += 1
+        }
         if (r?.error) log("守护进程：" + r.error)
         else if (r?.info && (!quiet || r.spawned)) {
           const bindHost = r.info.host || "127.0.0.1"
@@ -329,7 +357,11 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
         }
         return r
       })
-      .catch((e) => ({ info: null, spawned: false, error: short(e) }))
+      .catch((e) => {
+        lastInfo = null
+        consecutiveWatchdogFailures += 1
+        return { info: null, spawned: false, error: short(e) }
+      })
       .finally(() => {
         ensuring = null
       })
@@ -344,28 +376,38 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
   //      插件重启宿主、新老宿主交叠瞬间）绝不主动 shutdown 共享守护进程；
   //   2. 若本次宿主启动走的是「复用已有」（!spawned），3s 后复查一次，防止旧宿主
   //      被系统进程树清理带走守护进程后长期空窗；同时每 30s 轻量保活巡检（.unref()
-  //      不阻塞短命 CLI 进程退出）。
+  //      不阻塞短命 CLI 进程退出），失败按指数退避（issue #19）。
   let reuseCheckTimer = null
   let watchdogTimer = null
   let hostStopping = false
+  const scheduleWatchdog = () => {
+    if (hostStopping) return
+    const delay = watchdogDelayMs(consecutiveWatchdogFailures)
+    watchdogTimer = setTimeout(() => {
+      if (hostStopping) return
+      ensureOnce(undefined, true)
+        .catch(() => {})
+        .finally(() => {
+          scheduleWatchdog()
+        })
+    }, delay)
+    watchdogTimer.unref?.()
+  }
   boot.then((r) => {
     if (hostStopping) return
     if (r?.info && !r.spawned) {
       reuseCheckTimer = setTimeout(() => {
-        if (!hostStopping) ensureOnce(4000, true).catch(() => {})
+        if (!hostStopping) ensureOnce(undefined, true).catch(() => {})
       }, 3000)
       reuseCheckTimer.unref?.()
     }
-    watchdogTimer = setInterval(() => {
-      if (!hostStopping) ensureOnce(4000, true).catch(() => {})
-    }, 30_000)
-    watchdogTimer.unref?.()
+    scheduleWatchdog()
   })
 
   registerExitHooks(() => {
     hostStopping = true
     if (reuseCheckTimer) clearTimeout(reuseCheckTimer)
-    if (watchdogTimer) clearInterval(watchdogTimer)
+    if (watchdogTimer) clearTimeout(watchdogTimer)
   })
 
   const resolveClientInfo = async () => {
@@ -435,6 +477,7 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
               "任务腿：growth（成长）、mp（小程序链式任务 Sequential_Tasks_1–6 + school_season，次日解锁；Sequential_Tasks_7=PC灵感功能是 web playbook 任务，走 growth 腿，不走小程序链路）、campaign（运营活动任务：星巴克协作/记者节福利等，判据与领奖独立于成长体系）、streak（连登管家：补签/档位兑换/抽奖/礼包）、buddy（Buddy 盲盒，消耗成长能量）、travel（猫猫旅行）、night（夜猫子）；不填 = 设置里的默认。growth 与 mp 同时指定时小程序任务只由 mp 腿跑一遍",
             ),
             claim: optBool().describe("完成后自动领奖，默认跟随设置"),
+            campaignApp: optBool().describe("运营活动 App 任务是否启用云端真实对话触发，默认 false（不伪造、只提示）"),
             codes: optArr().describe(
               "任务 code 列表（workbuddy_tasks_list 里可以看到）；growth 腿只对这些任务接取/点亮/领奖，对所有选中账号生效；不填 = 全部任务",
             ),
@@ -444,6 +487,7 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
             if (Array.isArray(args?.uids)) body.uids = args.uids
             if (Array.isArray(args?.legs)) body.legs = args.legs
             if (args?.claim !== undefined) body.claim = !!args.claim
+            if (args?.campaignApp !== undefined) body.campaignApp = !!args.campaignApp
             if (Array.isArray(args?.codes)) body.codes = args.codes // 任务级勾选（CONTRACT §3）；daemon 归一化
             const r = await client.call("POST", "/api/run", body, 15000, ctx?.abort)
             if (r.status === 409) {
@@ -538,10 +582,12 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
             "跑一轮 WorkBuddy 连登管家：用补签卡补签昨日、领取新手礼包/活动补偿、兑换 7d/14d/28d 档位奖励、用完抽奖次数。纯收益且幂等，已做过的事自动跳过。",
           args: {
             uids: optArr().describe("要跑的账号 uid 列表；不填 = 全部可参与账号（已冻结的除外）"),
+            campaignApp: optBool().describe("是否启用 App 云端真实对话触发，默认跟随设置（false）"),
           },
           run: async (args, ctx) => {
             const body = {}
             if (Array.isArray(args?.uids)) body.uids = args.uids
+            if (args?.campaignApp !== undefined) body.campaignApp = !!args.campaignApp
             const r = await client.call("POST", "/api/streak/run", body, 55000, ctx?.abort)
             if (r.status === 409) return "批量任务运行中，稍后再跑连登管家。"
             if (r.status === 503) return `执行失败：${r.data?.error ?? "任务引擎不可用"}`
@@ -563,10 +609,12 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
             "跑一轮 WorkBuddy 运营活动任务（星巴克协作、记者节福利等）：补 viewed、按判据上报事件（对话/专家/技能/灵感案例）、领奖并回读回执。手机端 App 类判据只提示、不伪造。已领过的自动跳过。",
           args: {
             uids: optArr().describe("要跑的账号 uid 列表；不填 = 全部可参与账号（已冻结的除外）"),
+            campaignApp: optBool().describe("是否启用 App 云端真实对话触发，默认跟随设置（false）"),
           },
           run: async (args, ctx) => {
             const body = {}
             if (Array.isArray(args?.uids)) body.uids = args.uids
+            if (args?.campaignApp !== undefined) body.campaignApp = !!args.campaignApp
             const r = await client.call("POST", "/api/campaign/run", body, 55000, ctx?.abort)
             if (r.status === 409) return "批量任务运行中，稍后再跑活动任务。"
             if (r.status === 503) return `执行失败：${r.data?.error ?? "任务引擎不可用"}`
@@ -666,5 +714,11 @@ export const _internal = {
   hereDir,
   bindHint,
   normalizePort, // 与 lifecycle.mjs 共用的端口归一（透传引用，单一实现）
+  probeHostFor,
+  formatHttpHost,
+  daemonUrl,
+  WATCHDOG_BASE_MS,
+  WATCHDOG_MAX_MS,
+  watchdogDelayMs,
   _sleepUntil: sleepUntil,
 }

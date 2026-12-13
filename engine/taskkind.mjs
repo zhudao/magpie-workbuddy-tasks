@@ -51,7 +51,7 @@ export function deriveExpertIdFromJumpUrl(jumpUrl) {
     if (dec === s) break;
     s = dec;
   }
-  const m = /expertId=(ex_[A-Za-z0-9_-]{1,64})/.exec(s);
+  const m = /expert(?:Id|_id)=(ex_[A-Za-z0-9_-]{1,64})/.exec(s);
   return m ? m[1] : "";
 }
 

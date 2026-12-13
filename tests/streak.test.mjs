@@ -1138,3 +1138,73 @@ test("B2：lottery/summary 失败 → 回退 /lottery/chances 的 data.balance�
 function backendStreakDraws(b) {
   return b.backend.state.streakDraws;
 }
+
+test("streak：compensation-status 预检 —— active=false/claimed=true 跳过，active=true&&!claimed&&credit>0 才领", async () => {
+  const bSkip = boot({
+    streak: { days: 1, makeupBalance: 0, chances: 0, heatmap: [], redemption_status: { "7d": "locked" } },
+    giftResponses: { "claim-gift": { code: 2101, msg: "已领取过" }, "claim-compensation": { code: 0, data: { credit: 99 } } },
+  });
+  const resSkip = await runStreakSteward(bSkip.acct, {
+    now: bSkip.clock.now,
+    sleep: bSkip.clock.sleep,
+    gap: GAP,
+    fetch: async (url, init) => {
+      if (new URL(url).pathname === "/billing/meter/compensation-status") {
+        bSkip.backend.calls.push({ path: "/billing/meter/compensation-status", host: "www.codebuddy.cn", method: "POST", at: bSkip.clock.now() });
+        return { status: 200, text: async () => JSON.stringify({ code: 0, data: { active: false, claimed: true, credit_num: 100 } }) };
+      }
+      return bSkip.backend.fetchImpl(url, init);
+    },
+  });
+  assert.equal(resSkip.ok, true);
+  assert.equal(resSkip.earned, 0);
+  assert.equal(bSkip.backend.state.giftClaims.filter((g) => g.key === "claim-compensation").length, 0, "未激活/已领取时不发 claim-compensation");
+
+  const bClaim = boot({
+    streak: { days: 1, makeupBalance: 0, chances: 0, heatmap: [], redemption_status: { "7d": "locked" } },
+    giftResponses: { "claim-gift": { code: 2101, msg: "已领取过" }, "claim-compensation": { code: 0, data: { credit: 66 } } },
+  });
+  const resClaim = await runStreakSteward(bClaim.acct, {
+    now: bClaim.clock.now,
+    sleep: bClaim.clock.sleep,
+    gap: GAP,
+    fetch: async (url, init) => {
+      if (new URL(url).pathname === "/billing/meter/compensation-status") {
+        return { status: 200, text: async () => JSON.stringify({ code: 0, data: { active: true, claimed: false, credit_num: 66 } }) };
+      }
+      return bClaim.backend.fetchImpl(url, init);
+    },
+  });
+  assert.equal(resClaim.ok, true);
+  assert.equal(resClaim.earned, 66);
+});
+
+test("streak：fetchStreakState 当 redemption_status 缺档位状态时回退 /v2/activity/growth/redeem/summary", async () => {
+  const b = boot({
+    streak: { days: 8, makeupBalance: 0, chances: 0, redemption_status: {} },
+  });
+  const s = await fetchStreakState(b.acct, {
+    now: b.clock.now,
+    sleep: b.clock.sleep,
+    gap: GAP,
+    fetch: async (url, init) => {
+      if (new URL(url).pathname === "/v2/activity/growth/redeem/summary") {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            code: 0,
+            data: { starter_status: "available", advanced_status: "locked", legendary_status: "claimed", remaining_days: 6 },
+          }),
+        };
+      }
+      return b.backend.fetchImpl(url, init);
+    },
+  });
+  assert.equal(s.ok, true);
+  assert.deepEqual(s.tiers.map((t) => [t.tier, t.status]), [
+    ["7d", "available"],
+    ["14d", "locked"],
+    ["28d", "claimed"],
+  ]);
+  assert.equal(s.remainingDays, 6);
+});

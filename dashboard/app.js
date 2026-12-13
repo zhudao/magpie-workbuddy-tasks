@@ -6065,6 +6065,7 @@ function renderScheduler() {
   lastHasExtraHours = hasExtra;
   setChecked($("#defClaim"), settings.claim);
   setChecked($("#travelRelay"), !!settings.travelRelay);
+  if ($("#campaignApp")) setChecked($("#campaignApp"), !!settings.campaignApp);
   // gapMs = 上游调用间距（风控红线：任意两次上游调用 ≥1s）。回填与后端 upstreamGapMs()
   // 逐字同口径：max(MIN_UPSTREAM_GAP_MS, Number(gapMs) || MIN_UPSTREAM_GAP_MS) —— 两个兜底
   // 都是 MIN_UPSTREAM_GAP_MS(1000)，**不是** daemon 的 DEFAULT_SETTINGS.gapMs(1500)。
@@ -6189,7 +6190,12 @@ async function saveDefaults() {
     return;
   }
   const gapMs = Number($("#gapMs").value);
-  const body = { legs, claim: $("#defClaim").checked, travelRelay: $("#travelRelay").checked };
+  const body = {
+    legs,
+    claim: $("#defClaim").checked,
+    travelRelay: $("#travelRelay").checked,
+    ...( $("#campaignApp") ? { campaignApp: $("#campaignApp").checked } : {} ),
+  };
   if (Number.isFinite(gapMs)) body.gapMs = gapMs;
   try {
     const s = await api("api/settings", { method: "POST", body });
@@ -6212,12 +6218,13 @@ async function toggleScheduler(ev) {
   }
 }
 
-// POST /api/settings 的响应就是完整 settings（{scheduler,claim,travelRelay,legs,gapMs,hours,host}）
+// POST /api/settings 的响应就是完整 settings（{scheduler,claim,travelRelay,campaignApp,legs,gapMs,hours,host}）
 function applySettings(s) {
   if (!s || !state.data) return;
   state.data.settings = {
     claim: s.claim,
     travelRelay: !!s.travelRelay,
+    campaignApp: !!s.campaignApp,
     legs: s.legs,
     gapMs: s.gapMs,
     hours: s.hours,

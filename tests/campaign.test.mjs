@@ -25,6 +25,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
+import { DESKTOP_UA_CN } from "../engine/constants.mjs";
 import {
   CAMPAIGN_CASES,
   CAMPAIGN_CLAIM_POLL_TRIES,
@@ -32,12 +33,14 @@ import {
   CAMPAIGN_SLOW_POLL_TRIES,
   CAMPAIGN_SPECS,
   MP_EXPERT_CATEGORY,
+  appChat,
   campaignChatEvent,
   campaignDesktopEvents,
   campaignExpertEvents,
   campaignSkillEvents,
   claimCampaignTask,
   fetchCampaignState,
+  isAllowedAppBoxUrl,
   runCampaignTasks,
 } from "../engine/campaign.mjs";
 import { JobRunner } from "../engine/runner.mjs";
@@ -199,7 +202,7 @@ function campaignStub(opts = {}, clock = fakeClock(NOW)) {
         }
         return respond(200, { code: 0, data: {} });
       }
-      if (String(headers["User-Agent"] ?? "").includes("WorkBuddy/5.8.3")) {
+      if (String(headers["User-Agent"] ?? "") === DESKTOP_UA_CN || String(headers["User-Agent"] ?? "").includes("WorkBuddy/5.12.3")) {
         reports.push({ kind: "desktop", events, headers, host: u.host });
         for (const e of events) {
           if (e.eventCode === "playbook_prompt_send" && e.id === "cnb-content-calendar") completeTask("desktop_same");
@@ -918,4 +921,97 @@ test("campaign：清单读取本身返回 410 / code 12331 —— fetchCampaignS
   assert.equal(res.earned, 200);
   assert.ok(res.logs.some((l) => l.includes("☕️ 星巴克协作: 活动未开始或已结束，跳过")));
   assert.ok(!res.logs.some((l) => l.includes("活动任务读取失败")), "已结束不能写成读取失败");
+});
+
+test("campaign：isAllowedAppBoxUrl 仅放行腾讯/WorkBuddy 白名单 HTTPS 域", () => {
+  assert.equal(isAllowedAppBoxUrl("https://sandbox-1.workbuddy.agentos-worker.net"), true);
+  assert.equal(isAllowedAppBoxUrl("https://sub.codebuddy.cn"), true);
+  assert.equal(isAllowedAppBoxUrl("https://copilot.tencent.com"), true);
+  assert.equal(isAllowedAppBoxUrl("https://www.workbuddy.cn"), true);
+  // 拒绝不安全或越权地址
+  assert.equal(isAllowedAppBoxUrl("http://sandbox-1.workbuddy.agentos-worker.net"), false);
+  assert.equal(isAllowedAppBoxUrl("https://evil.com"), false);
+  assert.equal(isAllowedAppBoxUrl("https://notworkbuddy.cn"), false);
+  assert.equal(isAllowedAppBoxUrl("https://127.0.0.1"), false);
+  assert.equal(isAllowedAppBoxUrl("https://user:pass@copilot.tencent.com"), false);
+  assert.equal(isAllowedAppBoxUrl("https://copilot.tencent.com:8443"), false);
+  assert.equal(isAllowedAppBoxUrl("https://copilot.tencent.com?next=evil"), false);
+});
+
+test("campaign：campaignApp=true 时解锁星巴克 app 真实云端对话；boxUrl 越权拒绝", async () => {
+  const stub = campaignStub({ needViewFalse: true });
+  const boxCalls = [];
+  const sseBody = 'data: {"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}\n\n';
+  const fetchWithApp = async (url, init = {}) => {
+    const u = new URL(url);
+    const headers = init.headers ?? {};
+    if (u.pathname === "/v2/as/conversations/") {
+      stub.calls.push({ host: u.host, path: u.pathname, method: "POST", headers, at: stub.clock.now() });
+      return {
+        status: 200,
+        text: async () => JSON.stringify({
+          code: 0,
+          data: { session: { boxUrl: "https://box-42.workbuddy.agentos-worker.net", token: "box-ephemeral-tok" } },
+        }),
+      };
+    }
+    if (u.host === "box-42.workbuddy.agentos-worker.net" && u.pathname === "/acp/bootstrap") {
+      boxCalls.push({ url, headers, body: JSON.parse(init.body) });
+      stub.completed.add("app");
+      return { status: 200, text: async () => sseBody };
+    }
+    return stub.fetchImpl(url, init);
+  };
+
+  // 默认未开启 campaignApp 时：仍跳过且零 /v2/as/conversations/ 请求
+  const resOff = await runCampaignTasks(makeAcct(), {
+    now: stub.clock.now, sleep: stub.clock.sleep, fetch: fetchWithApp, gap: GAP,
+    codes: ["campaign_starbucks_2026:app"],
+  });
+  assert.equal(resOff.ok, true);
+  assert.equal(resOff.earned, 0);
+  assert.equal(boxCalls.length, 0);
+
+  // 开启 campaignApp: true（经 JobRunner spec 透传）：发起真实对话、沙盒用 boxToken 而非主 access token
+  const runner = new JobRunner({
+    accounts: [makeAcct({ access: "MASTER-SECRET-TOK" })],
+    now: stub.clock.now,
+    sleep: stub.clock.sleep,
+    fetch: fetchWithApp,
+  });
+  const job = runner.start({
+    legs: ["campaign"],
+    taskCodes: { "u-12345678": ["campaign_starbucks_2026:app"] },
+    campaignApp: true,
+  });
+  const done = await runner.wait(job.id);
+  assert.equal(done.totals.credit, 100);
+  assert.equal(boxCalls.length, 1);
+  assert.equal(boxCalls[0].headers["Authorization"], "Bearer box-ephemeral-tok");
+  assert.equal(boxCalls[0].headers["User-Agent"], "WorkBuddyApp/2.8.0");
+  assert.equal(boxCalls[0].body.prompt.params.prompt[0].text, '你只需要回复"Hi"');
+
+  // 非白名单 boxUrl：直接拒绝，绝不向外域发 boxToken
+  const evilCalled = [];
+  const resEvil = await appChat(makeAcct(), {
+    now: stub.clock.now,
+    sleep: stub.clock.sleep,
+    gap: GAP,
+    fetch: async (url) => {
+      const u = new URL(url);
+      if (u.pathname === "/v2/as/conversations/") {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            code: 0,
+            data: { session: { boxUrl: "https://evil.example.com", token: "box-tok" } },
+          }),
+        };
+      }
+      evilCalled.push(String(url));
+      return { status: 200, text: async () => sseBody };
+    },
+  });
+  assert.equal(resEvil.ok, false);
+  assert.equal(evilCalled.length, 0, "越权 boxUrl 绝不发出请求");
 });

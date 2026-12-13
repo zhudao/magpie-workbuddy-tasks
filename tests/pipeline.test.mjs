@@ -171,7 +171,7 @@ test("流水线：Buddy_App 5 连上报（桌面头）并领奖", async () => {
   const report = backend.calls.find((c) => c.path === "/v2/report");
   assert.ok(report, "必须有 /v2/report");
   assert.equal(report.body.length, 5, "Buddy_App 一次上报 5 条事件");
-  assert.equal(report.headers["User-Agent"], "WorkBuddy/5.5.6 WorkBuddy/5.5.6 CLI/2.137.1");
+  assert.equal(report.headers["User-Agent"], "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0");
 });
 
 test("流水线：任意两次上游调用间隔 ≥ 1000ms（假时钟断言）", async () => {
@@ -599,4 +599,95 @@ test("流水线：只领奖兜底 —— mp 码 completed → 不在兜底里发
     0,
     "除清单外零上游调用（无 report/claim/accept）",
   );
+});
+
+test("流水线：Buddy_App_QQ 已解锁 —— 接取 → 5.12.3 桌面 5 连 → 领奖 +100", async () => {
+  const clock = fakeClock(localTime(2026, 9, 15, 10, 0));
+  const backend = wbBackend({
+    clock,
+    tasks: [task("Buddy_App_QQ", { title: "企鹅教师助手", status: "not_accepted", target: 1, reward: 100 })],
+    litRules: { buddyapp_bindaccount_skip_click: "Buddy_App_QQ" },
+  });
+  const res = await runGrowthTasks(makeAcct(), {
+    now: clock.now, sleep: clock.sleep, fetch: backend.fetchImpl, gap: GAP, mpTasks: false, travel: false,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.earnedCredit, 100);
+  assert.deepEqual(backend.state.claims, ["Buddy_App_QQ"]);
+  const rep = backend.calls.find((c) => c.path === "/v2/report");
+  assert.ok(rep && rep.body.length === 5);
+  assert.equal(rep.headers["User-Agent"], "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0");
+  assert.equal(rep.body[0].ideVersion, "5.12.3");
+});
+
+test("流水线：wb_finder_follow 触发 subscribe-task/status 同步并自动领奖", async () => {
+  const clock = fakeClock(localTime(2026, 9, 15, 10, 0));
+  const backend = wbBackend({
+    clock,
+    tasks: [task("wb_finder_follow", { title: "关注官方视频号", status: "not_accepted", target: 1, reward: 100 })],
+    litRules: {},
+  });
+  let synced = false;
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.pathname === "/v2/activity/growth/subscribe-task/status") {
+      synced = true;
+      const t = backend.state.tasks[0];
+      t.current = 1;
+      t.accept_status = "completed";
+      return { status: 200, text: async () => JSON.stringify({ code: 0, data: { finder: true } }) };
+    }
+    return backend.fetchImpl(url, init);
+  };
+  const res = await runGrowthTasks(makeAcct(), {
+    now: clock.now, sleep: clock.sleep, fetch: fetchImpl, gap: GAP, mpTasks: false, travel: false,
+  });
+  assert.equal(synced, true, "未完成订阅任务先调 subscribe-task/status 同步");
+  assert.equal(res.ok, true);
+  assert.equal(res.earnedCredit, 100);
+  assert.deepEqual(backend.state.claims, ["wb_finder_follow"]);
+  assert.equal(backend.state.reports.length, 0, "unforgeable 订阅任务只领奖不上报");
+});
+
+test("流水线：Sequential_Tasks_7 发送 8 条桌面链并走桌面指纹/桌面头；动态 expert_use_* 走市场搜索", async () => {
+  const clock = fakeClock(localTime(2026, 9, 15, 10, 0));
+  const backend = wbBackend({
+    clock,
+    tasks: [
+      task("Sequential_Tasks_7", { title: "PC灵感功能", jump_url: "workbuddy://playbook", status: "accepted", target: 1, reward: 100 }),
+      task("expert_use_brandnew_dynamic", { title: "体验「测试动态专家」", jump_url: "workbuddy://experts", status: "not_accepted", target: 1, reward: 50 }),
+    ],
+    litRules: {
+      playbook_prompt_send: "Sequential_Tasks_7",
+      expert_actual_use: "expert_use_brandnew_dynamic",
+    },
+  });
+  const marketQueries = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.pathname === "/v2/operation-platform/market/expert/list") {
+      const b = JSON.parse(init.body || "{}");
+      marketQueries.push(b.keyword);
+      return {
+        status: 200,
+        text: async () => JSON.stringify({
+          code: 0,
+          data: { experts: [{ expert_id: "ex_Dynamic99", display_name_zh: { zh: "测试动态专家" } }] },
+        }),
+      };
+    }
+    return backend.fetchImpl(url, init);
+  };
+  const res = await runGrowthTasks(makeAcct(), {
+    now: clock.now, sleep: clock.sleep, fetch: fetchImpl, gap: GAP, mpTasks: false, travel: false,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.earnedCredit, 150);
+  assert.deepEqual(marketQueries, ["测试动态专家"]);
+  const st7Report = backend.calls.find((c) => c.path === "/v2/report" && Array.isArray(c.body) && c.body.length === 8);
+  assert.ok(st7Report, "Sequential_Tasks_7 一次上报 8 条事件");
+  assert.equal(st7Report.headers["User-Agent"], "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0");
+  assert.equal(st7Report.headers["X-Domain"], "copilot.tencent.com");
+  const exEv = backend.state.reports.find((e) => e.eventCode === "expert_actual_use");
+  assert.equal(exEv?.id, "ex_Dynamic99");
 });

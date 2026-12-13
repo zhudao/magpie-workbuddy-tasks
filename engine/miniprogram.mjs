@@ -25,7 +25,7 @@
 // 防风控：所有上游调用走 callJSON（重试/退避/403-11140 restricted 透传/chat 主机
 // 回退 + opts.spacer 全局节流）与 ctx.breathe，任意两次调用间隔 ≥ gap。
 
-import { ACCEPT_CHUNK, REPORT_SETTLE_MS, TASK_SPECS, WEB_BASE } from "./constants.mjs";
+import { ACCEPT_CHUNK, MP_CHAT_PACE_MS, REPORT_SETTLE_MS, TASK_SPECS, WEB_BASE } from "./constants.mjs";
 import { defaultNow } from "./identity.mjs";
 import { callJSON, ctxOf, growthBase as _growthBase } from "./upstream.mjs";
 
@@ -446,7 +446,8 @@ export async function runMiniProgramTasks(acct, opts = {}) {
 
     if (status === "not_accepted") continue; // 接取没成功：上报也是白费功夫
 
-    // 已接取未完成：按 code 生成整批事件，一次 report 发完
+    // 已接取未完成：单条任务一次上报；多条 chat_request_send（Sequential_Tasks_3/6）
+    // 按 ~45s 逐条节流上报，防止批量打包触发上游防作弊回滚（claim 400）。
     const need = Math.max(1, tgt - cur);
     const events = [];
     for (let i = 0; i < need; i++) {
@@ -457,9 +458,31 @@ export async function runMiniProgramTasks(acct, opts = {}) {
     }
     if (!events.length) continue; // 无事件构造方式（未来未收录的 MP-only code）→ 跳过
 
+    const paceMs = Math.max(1000, Number(opts.mpChatGapMs ?? MP_CHAT_PACE_MS));
+    const isPacedChat = events.length > 1 && events[0]?.eventCode === "chat_request_send";
     logs.push(`正在点亮小程序任务 [${name}] (需上报 ${need} 次)...`);
     acted = true;
-    await reportMPEvents(acct, events, opts);
+    if (isPacedChat) {
+      logs.push(`⏱ [${name}] 按防风控节奏逐条上报（共 ${events.length} 条，间隔 ${Math.round(paceMs / 1000)}s）`);
+      for (let i = 0; i < events.length; i++) {
+        if (ctx.signal?.aborted) break;
+        const stepNow = Math.floor(ctx.now());
+        const cid = `wb-mp-${stepNow}-${code}-${i}`;
+        const rid = `req-${stepNow}-${code}-${i}`;
+        const stepEv = mpEventForCode(code, i, cid, rid, stepNow) || events[i];
+        await reportMPEvents(acct, [stepEv], opts);
+        if (i < events.length - 1) {
+          const okSleep = await sleepAbortable(ctx, paceMs);
+          if (!okSleep) break;
+        }
+      }
+      if (ctx.signal?.aborted) {
+        logs.push(`⏹ [${name}] 任务已取消，停止后续小程序事件上报`);
+        break;
+      }
+    } else {
+      await reportMPEvents(acct, events, opts);
+    }
     await ctx.breathe(REPORT_SETTLE_MS); // 上报后等上游落账（hub: time.sleep(1.5)）
     if (claim) {
       const res = await claimMPTask(acct, code, opts);
@@ -494,6 +517,28 @@ function mpSelectedSet(codes) {
     if (typeof c === "string" && c.trim()) out.add(c.trim());
   }
   return out.size ? out : null;
+}
+
+async function sleepAbortable(ctx, ms) {
+  if (ctx.signal?.aborted) return false;
+  if (!(ms > 0)) return true;
+  if (!ctx.signal) {
+    await ctx.breathe(ms);
+    return true;
+  }
+  await new Promise((resolve) => {
+    let settled = false;
+    const onAbort = () => done();
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      ctx.signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    };
+    ctx.signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(ctx.breathe(ms)).then(done, done);
+  });
+  return !ctx.signal?.aborted;
 }
 
 function chatUrl(opts = {}) {

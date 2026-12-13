@@ -730,3 +730,49 @@ test("runMiniProgramTasks：lockedCodes 整条跳过（不进接取批次、不�
   assert.equal(res2.ok, true);
   assert.ok(!res2.logs.join("\n").includes("跳过"), "空锁清单 → 不跳过");
 });
+
+test("runMiniProgramTasks：Sequential_Tasks_3 逐条按 45s 节流上报，AbortController 可即时取消", async () => {
+  const clock = fakeClock(NOW);
+  const backend = wbBackend({
+    clock,
+    tasks: [task("Sequential_Tasks_3", { title: "小程序对话5次", status: "accepted", target: 5, reward: 300 })],
+    mpOnly: ["Sequential_Tasks_3"],
+    litRules: { chat_request_send: "Sequential_Tasks_3" },
+  });
+  const res = await runMiniProgramTasks(makeAcct(), {
+    now: clock.now, sleep: clock.sleep, fetch: backend.fetchImpl, gap: GAP,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.earnedCredit, 300);
+  const repCalls = backend.calls.filter((c) => c.path === "/v2/report");
+  assert.equal(repCalls.length, 5, "Sequential_Tasks_3 拆为 5 次单独上报（每次 1 条）");
+  for (const c of repCalls) assert.equal(c.body.length, 1);
+  for (let i = 1; i < repCalls.length; i++) {
+    assert.ok(repCalls[i].at - repCalls[i - 1].at >= 45000, `第 ${i} 条间隔应 ≥ 45000ms`);
+  }
+
+  // 中途中止：发完第 2 条后 abort，不再发剩余 3 条且不领奖
+  const clockAbort = fakeClock(NOW);
+  const backendAbort = wbBackend({
+    clock: clockAbort,
+    tasks: [task("Sequential_Tasks_3", { title: "小程序对话5次", status: "accepted", target: 5, reward: 300 })],
+    mpOnly: ["Sequential_Tasks_3"],
+    litRules: { chat_request_send: "Sequential_Tasks_3" },
+  });
+  const ctrl = new AbortController();
+  let seenReports = 0;
+  const fetchAbort = async (url, init) => {
+    const r = await backendAbort.fetchImpl(url, init);
+    if (new URL(url).pathname === "/v2/report") {
+      seenReports += 1;
+      if (seenReports === 2) ctrl.abort();
+    }
+    return r;
+  };
+  const resAbort = await runMiniProgramTasks(makeAcct(), {
+    now: clockAbort.now, sleep: clockAbort.sleep, fetch: fetchAbort, gap: GAP, signal: ctrl.signal,
+  });
+  assert.equal(resAbort.ok, true);
+  assert.equal(seenReports, 2, "abort 后立即停止剩余上报");
+  assert.equal(backendAbort.state.claims.length, 0, "abort 后不领奖");
+});

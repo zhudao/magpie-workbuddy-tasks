@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { TASK_SPECS, EXPERT_ID_POOL, TEAM_ID_POOL } from "../engine/constants.mjs";
+import { DESKTOP_VERSION_CN, TASK_SPECS, EXPERT_ID_POOL, TEAM_ID_POOL } from "../engine/constants.mjs";
 import { buildEvent } from "../engine/tasks.mjs";
 import { fakeClock, makeAcct } from "./helpers.mjs";
 
@@ -234,7 +234,7 @@ test("Buddy_App 5 连：5 条 buddyapp_* 事件 + 桌面指纹（2026-11-06 实�
   for (const e of chain) {
     assert.equal(e.userId, "uid-X");
     assert.equal(e.ideType, "WorkBuddy");
-    assert.equal(e.ideVersion, "5.5.6");
+    assert.equal(e.ideVersion, DESKTOP_VERSION_CN);
     assert.equal(e.extName, "workbuddy-desktop");
     assert.equal(e.timezone, "Asia/Shanghai");
     assert.ok(e.machineId && e.sessionId, "桌面指纹必须带 machineId/sessionId");
@@ -243,7 +243,27 @@ test("Buddy_App 5 连：5 条 buddyapp_* 事件 + 桌面指纹（2026-11-06 实�
       assert.equal(e.buddyName, "企鹅教师助手");
     }
   }
-  assert.equal(chain[2].elementId, "growth_buddy");
+  assert.equal(chain[2].elementId, "cb_y5Dy46tPQGGWtueMxXbe");
+  assert.equal(chain[2].elementName, "企鹅教师助手");
   assert.equal(chain[2].position, 2);
-  assert.equal(chain[2].isFirstPage, "1");
+  assert.equal(chain[2].isFirstPage, true);
+});
+
+test("deskplaybook（Sequential_Tasks_7）：6 连桌面对话 + 2 条 playbook 共 8 条事件", () => {
+  const chain = evList("deskplaybook");
+  assert.equal(chain.length, 8);
+  assert.deepEqual(chain.map((e) => e.eventCode), [
+    "agent_task_created",
+    "chat_message_send",
+    "chat_request_send",
+    "chat_message_response",
+    "chat_request_response",
+    "agent_task_completed",
+    "playbook_cta_click",
+    "playbook_prompt_send",
+  ]);
+  for (const e of chain) assert.equal(e.userId, "uid-X");
+  assert.equal(chain[0].timestamp, NOW);
+  assert.equal(chain[6].timestamp, NOW + 120);
+  assert.equal(chain[7].timestamp, NOW + 170);
 });

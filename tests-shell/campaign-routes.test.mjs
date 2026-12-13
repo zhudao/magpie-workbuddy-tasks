@@ -556,4 +556,19 @@ describe("POST /api/campaign/claim（单条活动任务领奖，§11.6 第 3 条
     assert.equal(star.claimable, 0);
     assert.equal(rep.ended, undefined);
   });
+
+  test("settings.campaignApp 默认 false，经 POST /api/settings 可开关并持久化到 state", async () => {
+    const s0 = await (await fetch(`${base()}/api/state`)).json();
+    assert.equal(s0.settings.campaignApp, false);
+
+    const p1 = await (await fetch(`${base()}/api/settings`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ campaignApp: true }),
+    })).json();
+    assert.equal(p1.campaignApp, true);
+
+    const s1 = await (await fetch(`${base()}/api/state`)).json();
+    assert.equal(s1.settings.campaignApp, true);
+  });
 });

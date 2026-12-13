@@ -66,9 +66,26 @@ export async function runBuddyOpen(acct, opts = {}) {
     return { ok: true, skipped: true, opened: 0, logs };
   }
   if (tstate !== "idle") {
-    // 未知状态值（上游新增/字段缺失）：同样保守跳过 —— 跳过永远比冒险开盒优先
-    logs.push(`Buddy 盲盒: 旅行状态未知（state=${tstate || "缺失"}），保守跳过开盒`);
-    return { ok: true, skipped: true, opened: 0, logs };
+    let allowEmptyFirst = false;
+    if (!tstate && !ts.data?.buddy_id) {
+      await ctx.breathe();
+      const info = await callJSON(
+        acct, "chat", chatUrl(opts) + "/activity/growth/buddy/info",
+        { method: "GET" },
+        opts,
+      );
+      if (info.restricted) {
+        return { ok: false, opened: 0, logs: ["Buddy 盲盒: 账号已被风控限制"], restricted: true };
+      }
+      const b = info.data?.buddy;
+      const isEmptyBuddy = b === null || (typeof b === "object" && !Array.isArray(b) && Object.keys(b).length === 0);
+      allowEmptyFirst = !!(info.ok && isEmptyBuddy);
+    }
+    if (!allowEmptyFirst) {
+      // 未知状态值（上游新增/字段缺失）：同样保守跳过 —— 跳过永远比冒险开盒优先
+      logs.push(`Buddy 盲盒: 旅行状态未知（state=${tstate || "缺失"}），保守跳过开盒`);
+      return { ok: true, skipped: true, opened: 0, logs };
+    }
   }
   // idle：放行。daily_limit_reached 是**旅行自己的**每日名额，与开盒无关，不据此跳过。
 

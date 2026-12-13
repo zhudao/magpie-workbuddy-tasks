@@ -6,7 +6,7 @@
   <meta name="robots" content="noindex">
   <!-- 静态文件版本：必须与 package.json 的 version 一致（后端测试比对四处：
        package.json / index.mjs 的 VERSION / page 页脚 / 这个 meta）。app.js 读它做版本一致性检查。 -->
-  <meta name="wb-version" content="0.4.11">
+  <meta name="wb-version" content="0.4.12">
   <title>WorkBuddy 任务 · 看板</title>
   <link rel="icon" href="logo-mark.png" type="image/png">
   <link rel="stylesheet" href="style.css">
@@ -391,6 +391,9 @@
               </div>
               <div class="adv-row">
                 <label class="check" title="开启上方排程后，到达后随机延迟 1–5 分钟自动领奖并续派至今日上限；「猫猫旅行」只填 1 个启动时间（如 9）即可次日循环"><input type="checkbox" id="travelRelay"> 猫猫旅行自动接力（需开排程，到达后随机延迟 1–5 分钟续派；只填 1 个启动时间即可）</label>
+              </div>
+              <div class="adv-row">
+                <label class="check" title="开启后，运营活动中「解锁 App 强大能力」等 App 类任务将使用 App 2.8.0 协议在云端沙盒发起真实对话触发；默认关闭（仅提示）"><input type="checkbox" id="campaignApp"> 运营活动启用 App 云端对话（星巴克 App 任务，默认关闭）</label>
               </div>
               <div class="adv-row">
                 <span class="field-label">上游调用间隔</span>

@@ -79,9 +79,9 @@ import { beijingDateKey, beijingHour, DEFAULT_GAP_MS, MIN_UPSTREAM_GAP_MS } from
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const VERSION = (() => {
   try {
-    return String(JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8")).version || "0.4.11")
+    return String(JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8")).version || "0.4.12")
   } catch {
-    return "0.4.11"
+    return "0.4.12"
   }
 })()
 
@@ -119,6 +119,7 @@ const DEFAULT_SETTINGS = {
   scheduler: false, // 小时窗口排程总开关：默认停用，须由用户在看板里显式点一次「启用排程」才生效
   claim: true, // 完成后自动领奖
   travelRelay: false, // 猫猫旅行自动接力（到达后随机延迟 60–300s 自动领奖并续派，默认关闭）
+  campaignApp: false, // 运营活动（如星巴克）解锁 App 任务云端对话开关：默认关闭（仅提示）
   // 手动运行未指定 legs 时的默认腿（0.3.3 起新增 streak：连登管家是纯收益且
   // 幂等，默认做；已在 settings.json 里存过 legs 的实例不受影响）。
   legs: ["growth", "streak", "travel"],
@@ -946,7 +947,7 @@ export async function startDaemon(opts = {}) {
   if (opts.skipExistingCheck !== true) {
     const prev = readDaemonInfo(stateDir)
     if (prev && prev.pid !== process.pid && pidAlive(prev.pid)) {
-      const alive = await probeDaemon(prev.port, prev.key).catch(() => null)
+      const alive = await probeDaemon(prev.port, prev.key, 1500, prev.host).catch(() => null)
       if (alive) {
         const err = new Error(`已有守护进程在运行（pid ${prev.pid}，端口 ${prev.port}），拒绝重复启动，避免双写凭据`)
         err.code = "WB_DAEMON_ALREADY_RUNNING"
@@ -1012,6 +1013,7 @@ export async function startDaemon(opts = {}) {
   settings.scheduler = settings.scheduler === true
   settings.claim = settings.claim === true
   settings.travelRelay = settings.travelRelay === true
+  settings.campaignApp = settings.campaignApp === true
   // 排程小时窗口支持 growth|mp|campaign|buddy|streak|travel|night：未知键一律不收，
   // 缺的键补默认（默认值全空 = 默认不排；用户 settings.json 里显式写空的腿保持空，
   // 不会被默认值复活）。
@@ -1624,6 +1626,9 @@ export async function startDaemon(opts = {}) {
     get travelRelay() {
       return !!settings.travelRelay
     },
+    get campaignApp() {
+      return !!settings.campaignApp
+    },
     // 铁律 4：全局节流器（上面创建的唯一实例）—— job 腿与 token 刷新的每一次
     // 上游调用都经它排队对齐，与快照刷新/手动操作共用同一份「上次放行时刻」。
     ...(upstreamSpacer ? { spacer: upstreamSpacer } : {}),
@@ -1825,6 +1830,7 @@ export async function startDaemon(opts = {}) {
       ...(upstreamSpacer ? { spacer: upstreamSpacer } : {}),
       bases: sanitizeHostMap(settings.host, process.env),
       env: { WB_CONFIG_DIR: cfgDir, WB_STATE_DIR: stateDir },
+      campaignApp: !!settings.campaignApp,
       // 传入账号时附带小程序锁回调（需求 2）：手动 /api/task/accept、
       // /api/task/claim 与快照刷新同样记录锁与领奖，保证 mp-locks.json 与批量
       // job 路径同一份台账。回调异常由引擎侧吞掉，不影响主流程。
@@ -2371,6 +2377,7 @@ export async function startDaemon(opts = {}) {
             trigger: "schedule",
             jitterMs: settings.jitterMs,
             travelRelay: !!settings.travelRelay,
+            campaignApp: !!settings.campaignApp,
           })
           fired[fireKey] = nowIso()
           fired.lastCycle = fired[fireKey]
@@ -2499,6 +2506,7 @@ export async function startDaemon(opts = {}) {
       // {uid: string[]} | null；growth 腿在 runner 里据此只处理选中任务。
       taskCodes: normalizeRunCodes(spec.codes, uids),
       travelRelay: spec.travelRelay !== undefined ? !!spec.travelRelay : !!settings.travelRelay,
+      campaignApp: spec.campaignApp !== undefined ? !!spec.campaignApp : !!settings.campaignApp,
     })
     if (job?.id) pendingJobId = job.id
     return job
@@ -3082,7 +3090,7 @@ export async function startDaemon(opts = {}) {
     },
   }
 
-  async function runKindForUids(uids, spec) {
+  async function runKindForUids(uids, spec, extraOpts = {}) {
     const fn = spec.engineFn()
     if (typeof fn !== "function") throw new Error(engineErrorsText())
     const explicit = Array.isArray(uids) && uids.length
@@ -3105,7 +3113,7 @@ export async function startDaemon(opts = {}) {
         continue
       }
       try {
-        const r = await fn(acct, engineOpts(acct))
+        const r = await fn(acct, { ...engineOpts(acct), ...extraOpts })
         if (r?.restricted) {
           freezeAccount(uid, { code: 11140, message: spec.freezeMsg })
           out.push({
@@ -3145,8 +3153,8 @@ export async function startDaemon(opts = {}) {
 
   // POST /api/campaign/run：手动跑一轮运营活动任务（viewed → 判据发射 → 领奖，
   // 全部由 engine/campaign.runCampaignTasks 按 §11.1 口径执行）。
-  async function doCampaignRun(uids) {
-    return runKindForUids(uids, RUN_KIND_SPECS.campaign)
+  async function doCampaignRun(uids, extraOpts = {}) {
+    return runKindForUids(uids, RUN_KIND_SPECS.campaign, extraOpts)
   }
 
   // streakRunInterpret(r, uid)：把引擎 runStreakSteward 的结果收敛成 §10.2 的
@@ -3414,6 +3422,7 @@ export async function startDaemon(opts = {}) {
       settings: {
         claim: settings.claim,
         travelRelay: !!settings.travelRelay,
+        campaignApp: !!settings.campaignApp,
         legs: settings.legs,
         gapMs: settings.gapMs,
         hours: settings.hours,
@@ -4219,7 +4228,8 @@ export async function startDaemon(opts = {}) {
         json(res, 400, { error: `请求体不是合法 JSON：${shortErr(e)}` })
         return
       }
-      const r = await manualOp(() => doCampaignRun(body.uids))
+      const extra = typeof body.campaignApp === "boolean" ? { campaignApp: body.campaignApp } : {}
+      const r = await manualOp(() => doCampaignRun(body.uids, extra))
       json(res, r.status, r.body)
       return
     }
@@ -4276,6 +4286,7 @@ export async function startDaemon(opts = {}) {
       if (typeof body.scheduler === "boolean") settings.scheduler = body.scheduler
       if (typeof body.claim === "boolean") settings.claim = body.claim
       if (typeof body.travelRelay === "boolean") settings.travelRelay = body.travelRelay
+      if (typeof body.campaignApp === "boolean") settings.campaignApp = body.campaignApp
       if (Array.isArray(body.legs)) settings.legs = body.legs.filter((l) => LEGS.includes(l))
       // gapMs 写入下限 = 红线下限（MIN_UPSTREAM_GAP_MS=1000，旧下限 500 已封死）：
       // 实际生效值经 upstreamGapMs() 永远 ≥1000ms，若旋钮还收 500，看板就在
@@ -4305,6 +4316,7 @@ export async function startDaemon(opts = {}) {
         scheduler: settings.scheduler,
         claim: settings.claim,
         travelRelay: settings.travelRelay,
+        campaignApp: !!settings.campaignApp,
         legs: settings.legs,
         gapMs: settings.gapMs,
         hours: settings.hours,
@@ -4636,7 +4648,7 @@ export async function startDaemon(opts = {}) {
   async function foreignLiveDaemonInDaemonJson() {
     const prev = readDaemonInfo(stateDir)
     if (!prev || prev.pid === process.pid || !pidAlive(prev.pid)) return null
-    const alive = await probeDaemon(prev.port, prev.key).catch(() => null)
+    const alive = await probeDaemon(prev.port, prev.key, 1500, prev.host).catch(() => null)
     if (!alive) return null
     if (alive.pid == null) return prev // 老版本 hello 无 pid：保守判冲突（升级期兼容）
     return Number(alive.pid) === Number(prev.pid) ? prev : null // 探到自己/别的进程 → 不算接管
@@ -4777,11 +4789,17 @@ export async function startDaemon(opts = {}) {
       .finally(() => {
         try {
           server.close(() => whenStoppedResolve())
+          server.closeIdleConnections?.()
         } catch {
           whenStoppedResolve()
         }
-        // 保险：close 回调万一不触发
-        setTimeout(whenStoppedResolve, 1000).unref?.()
+        // 保险：close 回调万一不触发（或仍有 keep-alive 连接），1s 后强拆连接并放行退出
+        setTimeout(() => {
+          try {
+            server.closeAllConnections?.()
+          } catch {}
+          whenStoppedResolve()
+        }, 1000).unref?.()
       })
     return whenStopped
   }
@@ -4797,6 +4815,7 @@ export async function startDaemon(opts = {}) {
   if (claimConflict) {
     try {
       server.close()
+      server.closeAllConnections?.()
     } catch {}
     log(
       `[daemon.json] bind 后写前复查发现守护进程已在运行（pid ${claimConflict.pid}，端口 ${claimConflict.port}）——` +
@@ -4893,6 +4912,12 @@ if (isMain) {
       process.on("exit", () => log("daemon 退出"))
       process.on("uncaughtException", (e) => log("[uncaught] " + shortErr(e)))
       process.on("unhandledRejection", (e) => log("[unhandled] " + shortErr(e)))
+      // 任何原因触发 shutdown()（如 heartbeatGuarded 拒双开让位、control.json=off、
+      // plugins.json 停用、magpie 失联、/api/shutdown）后确保独立进程真正退出，
+      // 不因残余 keep-alive socket 或未排空句柄悬空驻留（issue #19）。
+      h.whenStopped.then(() => {
+        setTimeout(() => process.exit(0), 50)
+      })
     })
     .catch((e) => {
       log("启动失败：" + shortErr(e))

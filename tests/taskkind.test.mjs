@@ -211,10 +211,12 @@ test("resolveTaskKind：canAccept/canLight 状态矩阵（六类任务 × 四种
       assert.equal(rk.canLight, grid[i][1], `${label} @ ${status} canLight`);
     });
   }
-  // desktopOnly 标记本身与状态无关：只剩 Buddy_App_QQ 一家
-  //（Buddy_App 已用 5 连桌面埋点实测打通；Library_read/RichMeow 也已移出）
+  // Buddy_App 与 Buddy_App_QQ 均已切至 5.12.3 桌面 5 连埋点，移出 DESKTOP_ONLY_TASKS
   assert.equal(resolveTaskKind({ code: "Buddy_App", jumpUrl: "workbuddy://home" }).desktopOnly, false);
-  assert.equal(resolveTaskKind({ code: "Buddy_App_QQ", jumpUrl: "workbuddy://home" }).desktopOnly, true);
+  assert.equal(resolveTaskKind({ code: "Buddy_App_QQ", jumpUrl: "workbuddy://home" }).desktopOnly, false);
+  const buddyQQ = resolveTaskKind({ code: "Buddy_App_QQ", jumpUrl: "", acceptStatus: "accepted", taskType: "single" });
+  assert.equal(buddyQQ.kind, "buddy5");
+  assert.equal(buddyQQ.canLight, true, "Buddy_App_QQ 5 连已可点亮");
   const buddy = resolveTaskKind({ code: "Buddy_App", jumpUrl: "", acceptStatus: "accepted", taskType: "single" });
   assert.equal(buddy.kind, "buddy5");
   assert.equal(buddy.canLight, true, "Buddy_App 5 连已可点亮");
@@ -338,8 +340,15 @@ test("resolveTaskKind：小程序任务（MP_TASK_SPECS / Sequential_Tasks_ 前�
   const s7 = resolveTaskKind({ code: "Sequential_Tasks_7", acceptStatus: "not_accepted", taskType: "single" });
   assert.equal(s7.source, "spec");
   assert.equal(s7.kind, "playbook");
-  // 未收录 code 的 jump_url 派生也不受影响
+  // 未收录 code 的 jump_url 派生也不受影响（兼容 expertId 与 expert_id）
   const derived = resolveTaskKind({ code: "expert_use_new", jumpUrl: jumpOf("ex_NewDer1ved0"), acceptStatus: "not_accepted", taskType: "single" });
   assert.equal(derived.source, "jump_url");
   assert.equal(derived.pinnedExpertId, "ex_NewDer1ved0");
+  assert.equal(deriveExpertIdFromJumpUrl("workbuddy://experts?expert_id=ex_Snake99"), "ex_Snake99");
+  // wb_finder_follow（关注官方视频号）收录为 unforgeable
+  const finder = resolveTaskKind({ code: "wb_finder_follow", acceptStatus: "accepted", taskType: "single" });
+  assert.equal(finder.source, "spec");
+  assert.equal(finder.unforgeable, true);
+  assert.equal(finder.canAccept, false);
+  assert.equal(finder.canLight, false);
 });

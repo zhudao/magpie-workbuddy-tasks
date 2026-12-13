@@ -220,24 +220,58 @@ export function pidAlive(pid) {
 // probeDaemon：GET /api/hello，且 name 必须是本插件——端口被别的程序占了不算数。
 // key 参数兼容保留：免密钥 daemon 不校验，但探测老版本 daemon（仍要密钥）时
 // 带上它才能探活，升级期平滑过渡。
+//
+// 地址口径（issue #19）：daemon 可能只绑在非回环具体地址上（如 Docker 网桥
+// 172.18.0.1 或局域网 IP），此时 127.0.0.1 必然 ECONNREFUSED；调用方必须传入
+// daemon.json 记录的 host。通配监听地址则映射到本机可连接地址（0.0.0.0 → 127.0.0.1，
+// :: → 先 ::1 再 127.0.0.1），IPv6 字面量按 RFC 3986 加方括号。
+export function probeHostFor(host) {
+  const h = String(host ?? "").trim().replace(/^\[|\]$/g, "")
+  if (!h || h === "0.0.0.0") return "127.0.0.1"
+  if (h === "::") return "::1"
+  return h
+}
+
+export function probeHostsFor(host) {
+  const h = String(host ?? "").trim().replace(/^\[|\]$/g, "")
+  if (!h || h === "0.0.0.0") return ["127.0.0.1"]
+  if (h === "::") return ["::1", "127.0.0.1"]
+  return [h]
+}
+
+export function formatHttpHost(host) {
+  const h = String(host ?? "").trim().replace(/^\[|\]$/g, "") || "127.0.0.1"
+  return h.includes(":") ? `[${h}]` : h
+}
+
+export function daemonUrl(info, path = "") {
+  const h = formatHttpHost(probeHostFor(info?.host))
+  return `http://${h}:${info.port}${path}`
+}
+
 export async function probeDaemon(port, key, timeoutMs = 1500, host = "127.0.0.1") {
-  let res
-  try {
-    res = await fetch(`http://${host}:${port}/api/hello`, {
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: key ? { authorization: `Bearer ${key}` } : undefined,
-    })
-  } catch {
-    return null
+  const hosts = probeHostsFor(host)
+  const perHostTimeout = hosts.length > 1 ? Math.max(300, Math.floor(timeoutMs / hosts.length)) : timeoutMs
+  for (const h of hosts) {
+    let res
+    try {
+      res = await fetch(`http://${formatHttpHost(h)}:${port}/api/hello`, {
+        signal: AbortSignal.timeout(perHostTimeout),
+        headers: key ? { authorization: `Bearer ${key}` } : undefined,
+      })
+    } catch {
+      continue
+    }
+    if (!res.ok) continue
+    let j = null
+    try {
+      j = await res.json()
+    } catch {
+      continue
+    }
+    if (j && j.name === PLUGIN_NAME) return j
   }
-  if (!res.ok) return null
-  let j = null
-  try {
-    j = await res.json()
-  } catch {
-    return null
-  }
-  return j && j.name === PLUGIN_NAME ? j : null
+  return null
 }
 
 // ---- 解释器解析（不碰 Bun.spawn；spawn+detached+unref 两边通用） -------
@@ -277,7 +311,32 @@ export function isPluginDisabledInConfig(cfgDir) {
   }
 }
 
-export async function ensureDaemon({ cfgDir, pluginDir, log = () => {}, budgetMs = SPAWN_BUDGET_MS, addr = "", port = "", version = "" } = {}) {
+// 校验 pid 是否像本插件的 daemon.mjs 进程（用于清理本宿主上次超时未就绪的自拉起进程）：
+// Linux 读 /proc/<pid>/cmdline 确认含 "daemon.mjs"，防止 pid 复用误杀无关进程；
+// 非 Linux 仅用于清理本宿主自己刚拉起且超时的 staleSpawnPid。
+function looksLikeDaemonPid(pid) {
+  const p = Number(pid)
+  if (!Number.isFinite(p) || p <= 0) return false
+  if (process.platform !== "linux") return true
+  try {
+    const cmd = readFileSync(`/proc/${p}/cmdline`, "utf8").replace(/\0+/g, " ")
+    return cmd.includes("daemon.mjs")
+  } catch (e) {
+    if (e?.code === "ENOENT" && existsSync("/proc/self/stat")) return false
+    return false
+  }
+}
+
+export async function ensureDaemon({
+  cfgDir,
+  pluginDir,
+  log = () => {},
+  budgetMs = SPAWN_BUDGET_MS,
+  addr = "",
+  port = "",
+  version = "",
+  staleSpawnPid = null,
+} = {}) {
   if (!cfgDir) {
     return { info: null, spawned: false, error: "无法定位 magpie 配置目录（可设 MAGPIE_CONFIG_DIR 环境变量）" }
   }
@@ -301,21 +360,27 @@ export async function ensureDaemon({ cfgDir, pluginDir, log = () => {}, budgetMs
   // 本进程照常复用（绝不重启健康进程），下次它退场后新进程才会绑回 wantPort。
   const prev = readDaemonInfo(stateDir)
   if (prev && pidAlive(prev.pid)) {
-    const hello = await probeDaemon(prev.port, prev.key).catch(() => null)
+    let hello = await probeDaemon(prev.port, prev.key, 1500, prev.host).catch(() => null)
+    let matchedHost = prev.host
+    if (!hello && addr && probeHostFor(addr) !== probeHostFor(prev.host)) {
+      hello = await probeDaemon(prev.port, prev.key, 1500, addr).catch(() => null)
+      if (hello) matchedHost = addr
+    }
     if (hello) {
+      const prevInfo = matchedHost === prev.host ? prev : { ...prev, host: matchedHost }
       if (version && hello.version && hello.version !== version) {
         log(`检测到守护进程版本变更（${hello.version} → ${version}），平滑升级中…`)
-        const targetPid = hello.pid ?? prev.pid
-        await shutdownDaemon({ ...prev, pid: targetPid }).catch(() => false)
+        const targetPid = hello.pid ?? prevInfo.pid
+        await shutdownDaemon({ ...prevInfo, pid: targetPid }).catch(() => false)
         const waitDown = Date.now() + 3000
         while (Date.now() < waitDown && pidAlive(targetPid)) await sleep(150)
       } else {
-        if (prev.port !== wantPort) {
+        if (prevInfo.port !== wantPort) {
           log(
-            `已有守护进程在 ${prev.port}（期望 ${wantPort}）：本次复用 ${prev.port}，看板地址用 ${prev.port}；重启后会回到 ${wantPort}`,
+            `已有守护进程在 ${prevInfo.port}（期望 ${wantPort}）：本次复用 ${prevInfo.port}，看板地址用 ${prevInfo.port}；重启后会回到 ${wantPort}`,
           )
         }
-        return { info: prev, spawned: false }
+        return { info: prevInfo, spawned: false }
       }
     }
   }
@@ -323,6 +388,23 @@ export async function ensureDaemon({ cfgDir, pluginDir, log = () => {}, budgetMs
   const daemonPath = join(pluginDir, "daemon.mjs")
   if (!existsSync(daemonPath)) {
     return { info: null, spawned: false, error: `找不到守护进程脚本：${daemonPath}` }
+  }
+
+  // 若上次由本宿主拉起、等待超时仍未就绪的进程还活着且仍未在 daemon.json 复用成功，
+  // 清理它后再拉新进程，避免 watchdog 退避后仍残留半启动/卡死子进程（issue #19）。
+  if (staleSpawnPid && Number(staleSpawnPid) > 0 && pidAlive(staleSpawnPid) && looksLikeDaemonPid(staleSpawnPid)) {
+    log(`清理上次超时未就绪的守护进程（pid ${staleSpawnPid}）…`)
+    try {
+      process.kill(Number(staleSpawnPid), "SIGTERM")
+    } catch {}
+    const waitDead = Date.now() + 1500
+    while (Date.now() < waitDead && pidAlive(staleSpawnPid)) await sleep(100)
+    if (pidAlive(staleSpawnPid) && looksLikeDaemonPid(staleSpawnPid)) {
+      try {
+        process.kill(Number(staleSpawnPid), "SIGKILL")
+      } catch {}
+      await sleep(100)
+    }
   }
 
   const key = prev?.key || daemonKey()
@@ -347,6 +429,10 @@ export async function ensureDaemon({ cfgDir, pluginDir, log = () => {}, budgetMs
   } catch (e) {
     return { info: null, spawned: false, error: `拉起守护进程失败：${e?.message ?? e}` }
   }
+  let childExited = false
+  child.once?.("exit", () => {
+    childExited = true
+  })
   child.unref?.()
   log(`已拉起守护进程（pid ${child.pid}），等待就绪…`)
 
@@ -357,17 +443,17 @@ export async function ensureDaemon({ cfgDir, pluginDir, log = () => {}, budgetMs
     // 必须等新子进程完成写盘认领（info.pid === child.pid），避免子进程刚 bind
     // 端口但未写 daemon.json 时，探活命中子进程却返回陈旧 daemon.json 里的旧 pid。
     if (info && Number(info.pid) === Number(child.pid)) {
-      const hello = await probeDaemon(info.port, info.key || key).catch(() => null)
+      const hello = await probeDaemon(info.port, info.key || key, 1500, info.host).catch(() => null)
       if (hello && (hello.pid == null || Number(hello.pid) === Number(child.pid))) {
         return { info, spawned: true }
       }
     }
-    if (!pidAlive(child.pid)) break // 起来又倒了：可能是竞态输家或端口/状态目录问题
+    if (childExited || !pidAlive(child.pid)) break // 起来又倒了：可能是竞态输家或端口/状态目录问题
   }
   // 兜底：若子进程在启动竞态中让位给另一新守护进程并已退出，复用那个活着的赢家
   const finalInfo = readDaemonInfo(stateDir)
   if (finalInfo && Number(finalInfo.pid) !== Number(child.pid) && pidAlive(finalInfo.pid)) {
-    const hello = await probeDaemon(finalInfo.port, finalInfo.key || key).catch(() => null)
+    const hello = await probeDaemon(finalInfo.port, finalInfo.key || key, 1500, finalInfo.host).catch(() => null)
     if (hello && (hello.pid == null || Number(hello.pid) === Number(finalInfo.pid))) {
       return { info: finalInfo, spawned: false }
     }
@@ -375,6 +461,7 @@ export async function ensureDaemon({ cfgDir, pluginDir, log = () => {}, budgetMs
   return {
     info: finalInfo,
     spawned: true,
+    ...(!childExited && pidAlive(child.pid) ? { spawnedPid: child.pid } : {}),
     error: "守护进程未能在时限内就绪（详情见 magpie 日志里 plugin: 开头的行）",
   }
 }
@@ -388,24 +475,25 @@ export async function shutdownDaemon(info, timeoutMs = 2500) {
   // 身份校验（issue #9）：带 pid 时先确认端口上仍是同一个进程，绝不误杀后来接管的
   // 新守护进程；同时把 ?pid=... 传给服务端双重把关。
   if (info.pid != null) {
-    const hello = await probeDaemon(info.port, info.key, Math.min(1000, timeoutMs)).catch(() => null)
+    const hello = await probeDaemon(info.port, info.key, Math.min(1000, timeoutMs), info.host).catch(() => null)
     if (!hello) return false
     if (hello.pid != null && Number(hello.pid) !== Number(info.pid)) return false
   }
-  try {
-    const qs = info.pid != null ? `?pid=${encodeURIComponent(String(info.pid))}` : ""
-    const res = await fetch(`http://127.0.0.1:${info.port}/api/shutdown${qs}`, {
-      method: "POST",
-      headers: {
-        ...(info.key ? { authorization: `Bearer ${info.key}` } : {}),
-        "x-workbuddy-requested-with": "1",
-      },
-      signal: AbortSignal.timeout(timeoutMs),
-    })
-    return res.ok
-  } catch {
-    return false
+  const qs = info.pid != null ? `?pid=${encodeURIComponent(String(info.pid))}` : ""
+  for (const h of probeHostsFor(info.host)) {
+    try {
+      const res = await fetch(`http://${formatHttpHost(h)}:${info.port}/api/shutdown${qs}`, {
+        method: "POST",
+        headers: {
+          ...(info.key ? { authorization: `Bearer ${info.key}` } : {}),
+          "x-workbuddy-requested-with": "1",
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      return res.ok
+    } catch {}
   }
+  return false
 }
 
 // ---- 宿主退出钩子 -------------------------------------------------------

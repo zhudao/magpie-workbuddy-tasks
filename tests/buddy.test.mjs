@@ -292,3 +292,31 @@ test("A4：state 未知值/缺失 → 保守跳过，绝不冒险开盒", async 
     assert.equal(backend.calls.filter((c) => c.path === "/v2/activity/growth/buddy/open").length, 0, "未知状态绝不开盒");
   }
 });
+
+test("buddy：state 缺失且无 buddy_id 时经 buddy/info 确认空账号可放行，非空仍跳过", async () => {
+  const clean = boot({
+    travel: { state: "" },
+    buddies: [],
+    buddyInfo: null,
+    buddyQuota: { affordable: 1, max_open_count: 1 },
+    buddyOpenResponse: { code: 0, data: { buddy: "小新猫" } },
+  });
+  const rOk = await runBuddyOpen(clean.acct, {
+    now: clean.clock.now, sleep: clean.clock.sleep, fetch: clean.backend.fetchImpl, gap: GAP,
+  });
+  assert.equal(rOk.ok, true);
+  assert.equal(rOk.opened, 1);
+
+  const hasBuddy = boot({
+    travel: { state: "" },
+    buddies: [{ instance_id: "b1" }],
+    buddyInfo: { instance_id: "b1" },
+    buddyQuota: { affordable: 1, max_open_count: 1 },
+  });
+  const rSkip = await runBuddyOpen(hasBuddy.acct, {
+    now: hasBuddy.clock.now, sleep: hasBuddy.clock.sleep, fetch: hasBuddy.backend.fetchImpl, gap: GAP,
+  });
+  assert.equal(rSkip.ok, true);
+  assert.equal(rSkip.opened, 0);
+  assert.ok(rSkip.logs[0].includes("旅行状态未知"));
+});

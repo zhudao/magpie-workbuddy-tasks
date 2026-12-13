@@ -15,6 +15,8 @@
 import {
   ACCEPT_CHUNK,
   CLAIM_POLL_ATTEMPTS,
+  DESKTOP_COMMIT_CN,
+  DESKTOP_RELEASE_DATE_CN,
   DESKTOP_UA_CN,
   DESKTOP_VERSION_CN,
   EXPERT_ID_POOL,
@@ -42,7 +44,7 @@ import { randomUUID } from "node:crypto";
 import { deriveId, uuidHex } from "./fingerprint.mjs";
 import { defaultNow } from "./identity.mjs";
 import { MP_TASK_CODES, runMiniProgramTasks } from "./miniprogram.mjs"; // 小程序链式任务（CONTRACT §7）
-import { resolveTaskKind } from "./taskkind.mjs"; // 任务 → kind 解析（CONTRACT §2/§7，唯一判断源）
+import { expertNameFromTitle, resolveTaskKind } from "./taskkind.mjs"; // 任务 → kind 解析（CONTRACT §2/§7，唯一判断源）
 import { makeupCardsOf } from "./streak.mjs"; // 补签卡余额双形状解析（与连登管家同一判定源）
 import { runCatTravel } from "./travel.mjs"; // 循环引用（travel 需要 tasks 的流水线件）；ESM 函数声明提升下安全
 import {
@@ -123,6 +125,69 @@ export async function fetchEnergy(acct, opts = {}) {
   await ctx.breathe();
   const res = await callJSON(acct, "chat", chatUrl(opts) + "/v2/activity/growth/energy", { method: "GET" }, opts);
   return res.ok ? res.data?.balance ?? 0 : 0;
+}
+
+const SUBSCRIBE_TASK_CODES = new Set(["wb_wechat_oa_subscribe_task", "wb_finder_follow"]);
+
+// syncSubscribeStatus(acct, opts) -> {ok, restricted?, skipped?, data?}
+// 触发服务端同步微信公众号（wb_wechat_oa_subscribe_task）与官方视频号
+//（wb_finder_follow）订阅状态：真实关注过但成长清单还没刷新时，先同步再重拉清单
+// 即可走 claimOnly 自动领奖。非阻塞（404/网络错误不阻断主流程）。
+export async function syncSubscribeStatus(acct, opts = {}) {
+  if (acct?.enterpriseId || acct?.provider !== "workbuddy") {
+    return { ok: false, skipped: true };
+  }
+  const ctx = ctxOf(opts);
+  await ctx.breathe();
+  const res = await callJSON(
+    acct,
+    "chat",
+    chatUrl(opts) + "/v2/activity/growth/subscribe-task/status",
+    { method: "GET" },
+    opts,
+  );
+  if (res.restricted) {
+    return { ok: false, restricted: true, msg: res.msg || "restricted" };
+  }
+  return { ok: !!res.ok, data: res.data ?? null };
+}
+
+// searchMarketExpert(acct, keyword, opts) -> {expert: [id, name] | null, restricted?}
+// 当新的 expert_use_* 任务不在 TASK_SPECS 且 jump_url 也没携带 expertId 时，按
+// 标题提取的关键词查市场列表兜底（只认真 ex_... id，未命中绝不猜测拼接）。
+export async function searchMarketExpert(acct, keyword, opts = {}) {
+  const kw = String(keyword ?? "").trim();
+  if (!kw || acct?.enterpriseId || acct?.provider !== "workbuddy") {
+    return { expert: null };
+  }
+  const ctx = ctxOf(opts);
+  await ctx.breathe();
+  const base = String(opts.bases?.bill || "").trim().replace(/\/+$/, "") || billUrl();
+  const res = await callJSON(
+    acct,
+    "chat",
+    base + "/v2/operation-platform/market/expert/list",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        edition_mode: "all,domestic",
+        page: 1,
+        page_size: 10,
+        keyword: kw,
+      }),
+    },
+    opts,
+  );
+  if (res.restricted) return { expert: null, restricted: true };
+  if (!res.ok) return { expert: null };
+  for (const item of res.data?.experts ?? []) {
+    const id = String(item?.expert_id ?? "").trim();
+    if (!id.startsWith("ex_")) continue;
+    const disp = item.display_name_zh;
+    const nm = String((typeof disp === "object" && disp ? disp.zh : disp) || item.name || kw).trim();
+    return { expert: [id, nm || kw] };
+  }
+  return { expert: null };
 }
 
 // fetchGrowthSummary(acct, opts) -> 能量 / 连登 / 抽奖 / 旅行一次性快照
@@ -297,7 +362,7 @@ export async function reportBuddy5Events(acct, events, opts = {}) {
       body: JSON.stringify(list),
       headers: {
         "Content-Type": "application/json;charset=UTF-8",
-        "User-Agent": "WorkBuddy/5.5.6 WorkBuddy/5.5.6 CLI/2.137.1",
+        "User-Agent": DESKTOP_UA_CN,
         "X-Domain": base,
         "X-Product": "SaaS",
         "X-Request-ID": deriveId(uid, "req") + String(Math.floor(ctx.now()) % 1000000),
@@ -320,7 +385,7 @@ function desktopFingerprint(uid, nick, nowMs) {
   return {
     timezone: "Asia/Shanghai", reportDelay: 2000, userId: uid,
     username: nick, userNickname: nick, product: "SaaS",
-    releaseDate: 1789036585355, commit: "5f9692923c93033111c51ad7b003eb80204a9b75",
+    releaseDate: DESKTOP_RELEASE_DATE_CN, commit: DESKTOP_COMMIT_CN,
     ideName: "WorkBuddy", ideType: "WorkBuddy",
     ideVersion: DESKTOP_VERSION_CN, machineId: deriveId(uid, "machine"),
     sessionId: deriveId(uid, "session"),
@@ -801,22 +866,13 @@ export function buildEvent(acct, kind, idx = 0, expert = null, opts = {}) {
     const nick = acct.nickname || "";
     const buddyId = "cb_y5Dy46tPQGGWtueMxXbe";
     const buddyName = "企鹅教师助手";
-    const fp = {
-      timezone: "Asia/Shanghai", reportDelay: 2000, userId: uid,
-      username: nick, userNickname: nick, product: "SaaS",
-      releaseDate: 1789036585355, commit: "5f9692923c93033111c51ad7b003eb80204a9b75",
-      ideName: "WorkBuddy", ideType: "WorkBuddy", ideVersion: "5.5.6",
-      machineId: deriveId(uid, "machine"), sessionId: deriveId(uid, "session"),
-      extName: "workbuddy-desktop", extVersion: "5.5.6",
-      os: "win32", arch: "x64", osVersion: "10.0.26220", cpuCores: 20, memorySize: 24,
-      timestamp: now, presentAt: now,
-    };
+    const fp = desktopFingerprint(uid, nick, now);
     return [
       { ...fp, eventCode: "buddyapp_discover_click", mode: "LOCAL", buddyId, buddyName },
-      { ...fp, eventCode: "buddyapp_show", elementId: "growth_buddy", elementName: buddyName, position: 2 },
-      { ...fp, eventCode: "buddyapp_enter_click", elementId: "growth_buddy", elementName: buddyName, position: 2, isFirstPage: "1" },
-      { ...fp, eventCode: "buddyapp_auth_confirm_click", mode: "LOCAL", buddyId, buddyName },
-      { ...fp, eventCode: "buddyapp_bindaccount_skip_click", mode: "LOCAL", buddyId, buddyName },
+      { ...fp, eventCode: "buddyapp_show", elementId: buddyId, elementName: buddyName, position: 2 },
+      { ...fp, eventCode: "buddyapp_enter_click", elementId: buddyId, elementName: buddyName, position: 2, isFirstPage: true },
+      { ...fp, eventCode: "buddyapp_auth_confirm_click", mode: "LOCAL", elementId: buddyId, elementName: buddyName, buddyId, buddyName },
+      { ...fp, eventCode: "buddyapp_bindaccount_skip_click", mode: "LOCAL", elementId: buddyId, elementName: buddyName, buddyId, buddyName },
     ];
   }
   // RichMeow（RichMeow_Chat，桌面端发起 1 次对话）：hub 937c179 的 6 条
@@ -874,6 +930,14 @@ export function buildEvent(acct, kind, idx = 0, expert = null, opts = {}) {
         skills: "", skillNames: "", userId: uid },
     ];
   }
+  // Sequential_Tasks_7（PC灵感功能）：在 playbook 双事件前补发一套桌面 6 连对话链，
+  // 合并成 8 条走 reportDesktopEvents 桌面指纹与头族上报（抗回滚对齐）。
+  if (kind === "deskplaybook") {
+    return [
+      ...buildEvent(acct, "richmeow", idx, expert, { ...opts, now: () => now }),
+      ...buildEvent(acct, "playbook", idx, expert, { ...opts, now: () => now + 120 }),
+    ];
+  }
   if (kind === "skin") {
     return { eventCode: "appearance_skin_apply", timestamp: now, reportDelay: 0,
       action: "apply", source: "settings_close", id: "theme-tkmw7j",
@@ -900,12 +964,43 @@ export async function progressTask(acct, t, logs, opts = {}) {
   const ctx = ctxOf(opts);
   const claim = opts.claim !== false;
   const code = t.code;
-  const rk = resolveTaskKind(t);
-  const spec = rk.spec;
-  const name = spec?.name || t.title || code;
   const status = t.acceptStatus;
   const cur = t.progress?.current ?? 0;
   const tgt = t.progress?.target ?? 1;
+  let rk = resolveTaskKind(t);
+  let dynamicExpert = t.resolvedExpert ?? null;
+  if (
+    rk.source === "none" &&
+    !dynamicExpert &&
+    code.startsWith("expert_use_") &&
+    status !== "claimed" &&
+    status !== "completed" &&
+    cur < tgt
+  ) {
+    const kw = expertNameFromTitle(t.title || "");
+    if (kw) {
+      const mRes = await searchMarketExpert(acct, kw, opts);
+      if (mRes.restricted) {
+        return { credit: 0, energy: 0, lit: 0, claimed: 0, restricted: true };
+      }
+      if (mRes.expert) dynamicExpert = mRes.expert;
+    }
+  }
+  if (rk.source === "none" && dynamicExpert) {
+    rk = {
+      ...rk,
+      source: "market",
+      kind: "expert",
+      unforgeable: false,
+      reason: "",
+      acceptible: true,
+      lightable: true,
+      pinnedExpertId: dynamicExpert[0],
+      expertName: dynamicExpert[1],
+    };
+  }
+  const spec = rk.spec;
+  const name = spec?.name || t.title || code;
 
   // 小程序链式任务（0.3.0 起会经快照进看板，但执行链路在 miniprogram 模块）：
   // 绝不走 web 的事件构造/上报/领奖 —— buildEvent 没有 "mp" 分支，硬闯只会发出
@@ -1040,7 +1135,7 @@ export async function progressTask(acct, t, logs, opts = {}) {
   let reportOk = true;
   let idPool = null;
   if (kind === "expert" || kind === "team") idPool = kind === "team" ? TEAM_ID_POOL : EXPERT_ID_POOL;
-  let fixedExpert = spec?.expert ?? null;
+  let fixedExpert = spec?.expert ?? dynamicExpert ?? null;
   if (!fixedExpert && rk.pinnedExpertId) {
     // 钉死/派生专家 id（CONTRACT §7）：lighthouse 的常量钉死与 expert_use_*
     // 从 jump_url 解出的 id 都走这里 —— 上游按 (eventCode,id) 去重，池子里的
@@ -1058,13 +1153,17 @@ export async function progressTask(acct, t, logs, opts = {}) {
         const [pid, pnm] = idPool[(cur + i) % idPool.length];
         expert = [pid, pnm];
       }
-      const ev = buildEvent(acct, kind, i, expert, { now: ctx.now });
-      // playbook / RichMeow / Buddy 连链构造器返回数组：一次 report 带上整条链；
-      // Buddy 5 连还要走专用桌面头（reportBuddy5Events），其余 kind 用通用 chat 上报。
+      const evKind = spec?.desktopChain && kind === "playbook" ? "deskplaybook" : kind;
+      const ev = buildEvent(acct, evKind, i, expert, { now: ctx.now });
+      // playbook / deskplaybook / RichMeow / Buddy 连链构造器返回数组：一次 report 带上整条链；
+      // Buddy 5 连走 reportBuddy5Events，deskplaybook 走桌面指纹+桌面头（reportDesktopEvents），
+      // 其余 kind 用通用 chat 上报。
       const list = Array.isArray(ev) ? ev : [ev];
       ok = kind === "buddy5"
         ? await reportBuddy5Events(acct, list, opts)
-        : await reportEvents(acct, list, opts);
+        : evKind === "deskplaybook"
+          ? await reportDesktopEvents(acct, list, opts)
+          : await reportEvents(acct, list, opts);
     }
     if (!ok) reportOk = false;
     if (i < need - 1) await ctx.breathe();
@@ -1194,6 +1293,60 @@ export async function runGrowthTasks(acct, opts = {}) {
   }
   tasks = scope(tasks);
 
+  // 订阅任务状态同步（公众号 / 视频号）：清单存在待完成的订阅任务时先调一次
+  // subscribe-task/status，服务端更新后再重拉清单即可直接走 claimOnly 领奖。
+  const hasPendingSubscribe = tasks.some(
+    (t) =>
+      SUBSCRIBE_TASK_CODES.has(t.code) &&
+      t.acceptStatus !== "claimed" &&
+      t.acceptStatus !== "completed" &&
+      (t.progress?.current ?? 0) < (t.progress?.target ?? 1),
+  );
+  if (hasPendingSubscribe) {
+    const sr = await syncSubscribeStatus(acct, run);
+    if (sr.restricted) {
+      return { ok: false, restricted: true, logs, earnedCredit: totals.credit, ...totals };
+    }
+    if (sr.ok) {
+      const refreshed = await fetchTasks(acct, run);
+      if (refreshed.length) tasks = scope(refreshed);
+    }
+  }
+
+  // 动态专家兜底：不在 TASK_SPECS 且 jump_url 未带 expertId 的 expert_use_* 任务，
+  // 通过市场搜索反查真实 ex_...，命中后解除 unforgeable 以正常接取与点亮。
+  const resolvedExpertCache = new Map();
+  const applyResolvedExperts = (list) => {
+    for (const t of list) {
+      const hit = resolvedExpertCache.get(t.code);
+      if (hit) {
+        t.resolvedExpert = hit;
+        t.unforgeable = false;
+        t.reason = "";
+      }
+    }
+  };
+  for (const t of tasks) {
+    if (
+      t.code.startsWith("expert_use_") &&
+      t.unforgeable &&
+      t.acceptStatus !== "claimed" &&
+      t.acceptStatus !== "completed" &&
+      (t.progress?.current ?? 0) < (t.progress?.target ?? 1)
+    ) {
+      const kw = expertNameFromTitle(t.title || "");
+      if (!kw) continue;
+      const mRes = await searchMarketExpert(acct, kw, run);
+      if (mRes.restricted) {
+        return { ok: false, restricted: true, logs, earnedCredit: totals.credit, ...totals };
+      }
+      if (mRes.expert) {
+        resolvedExpertCache.set(t.code, mRes.expert);
+      }
+    }
+  }
+  applyResolvedExperts(tasks);
+
   // 次日锁（0.3.2/2026-11-11 实测：web 清单也带 locked/unlock_at，如 ST7）：
   // 锁定任务整条跳过 —— 不进接取批次（needsAccept 已排除，避免必败的 accept
   // error）、不上报、不领奖；claimed 优先（已领奖不被陈旧锁字段挡住，与小程序
@@ -1253,6 +1406,7 @@ export async function runGrowthTasks(acct, opts = {}) {
       return { ok: false, logs, earnedCredit: totals.credit, ...totals };
     }
     tasks = scope(refetched);
+    applyResolvedExperts(tasks);
     const still = tasks.filter(needsAccept).map((t) => t.code);
     if (still.length) {
       emit(`仍有 ${still.length} 个未接取，重试接取一次...`);
@@ -1271,6 +1425,7 @@ export async function runGrowthTasks(acct, opts = {}) {
         return { ok: false, logs, earnedCredit: totals.credit, ...totals };
       }
       tasks = scope(refetched);
+    applyResolvedExperts(tasks);
     }
     const stillPending = tasks.filter(needsAccept).map((t) => t.code);
     if (stillPending.length) {

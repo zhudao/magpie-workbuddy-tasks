@@ -41,10 +41,208 @@
 //   - 活动读取失败要与「活动没下发」严格区分（日志写明 HTTP 状态与正文片段）；
 //   - 绝不抛；restricted（HTTP 403 / code 11140）透传给调用方走 §10.5 冻结。
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { MP_REPORT_HEADERS, mpBase } from "./miniprogram.mjs";
+import { uuidHex } from "./fingerprint.mjs";
 import { newGrowthMessageId, reportDesktopEvents } from "./tasks.mjs";
-import { billBase as _billBase, callJSON, ctxOf } from "./upstream.mjs";
+import { billBase as _billBase, callJSON, ctxOf, growthBase as _growthBase } from "./upstream.mjs";
+
+const APP_UA = "WorkBuddyApp/2.8.0";
+const APP_VERSION = "2.8.0";
+const APP_STREAM_TIMEOUT_MS = 30000;
+const APP_BOX_DOMAINS = [
+  "workbuddy.agentos-worker.net",
+  "tencent.com",
+  "codebuddy.cn",
+  "workbuddy.cn",
+];
+
+// isAllowedAppBoxUrl(raw)：校验云端沙盒返回的 boxUrl —— 仅允许 HTTPS、无认证/查询/
+// 锚点、默认端口、且域名命中腾讯/WorkBuddy 白名单后缀，防恶意下发诱导内网或外泄。
+export function isAllowedAppBoxUrl(raw) {
+  let u;
+  try {
+    u = new URL(String(raw ?? ""));
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "https:") return false;
+  if (u.username || u.password || u.search || u.hash) return false;
+  if (u.port && u.port !== "443") return false;
+  const host = u.hostname.toLowerCase();
+  return APP_BOX_DOMAINS.some((d) => host === d || host.endsWith("." + d));
+}
+
+function appChatBase(opts = {}) {
+  const fromOpts = String(opts.base || opts.bases?.chat || "").trim();
+  return fromOpts ? fromOpts.replace(/\/+$/, "") : _growthBase(opts.env ?? globalThis.process?.env ?? {});
+}
+
+function buildAppBaseHeaders(uid, requestId) {
+  return {
+    "Content-Type": "application/json;charset=UTF-8",
+    Accept: "application/json, text/plain, */*",
+    "User-Agent": APP_UA,
+    "X-Client-Version": APP_VERSION,
+    "X-Client-Product": "workbuddy-app",
+    "X-Client-Platform": "android",
+    "X-User-Id": uid,
+    "X-Request-ID": requestId,
+  };
+}
+
+// appChat(acct, opts, log?) -> {ok, restricted?}
+// 可选能力（仅 opts.campaignApp === true 时触发）：走 WorkBuddyApp 2.8.0 协议
+// 建会并调用 sandbox /acp/bootstrap SSE 发一条真实「Hi」对话，读到 end_turn
+// 即收尾，绝不把账号主 access token 发往沙盒 boxUrl。
+export async function appChat(acct, opts = {}, log = null) {
+  const ctx = ctxOf(opts);
+  const uid = String(acct?.uid ?? "");
+  await ctx.breathe();
+
+  const convRes = await callJSON(
+    acct,
+    "chat",
+    appChatBase(opts) + "/v2/as/conversations/",
+    {
+      method: "POST",
+      body: JSON.stringify({ name: "开始新对话", conversationOrigin: "agents" }),
+      replaceHeaders: true,
+      headers: buildAppBaseHeaders(uid, uuidHex()),
+    },
+    opts,
+  );
+  if (convRes.restricted) {
+    return { ok: false, restricted: true };
+  }
+  if (!convRes.ok) {
+    if (log) log(`   ⚠️ App 云端建会失败: ${convRes.msg || `HTTP ${convRes.status ?? 0}`}`);
+    return { ok: false };
+  }
+  const boxUrlRaw = String(convRes.data?.session?.boxUrl ?? "").trim();
+  const boxToken = String(convRes.data?.session?.token ?? "").trim();
+  const boxUrl = boxUrlRaw.replace(/\/+$/, "");
+  if (!boxToken || !isAllowedAppBoxUrl(boxUrl)) {
+    if (log) log("   ⚠️ App 云端沙盒地址校验失败或缺少 session token，跳过");
+    return { ok: false };
+  }
+
+  const machineId = createHash("sha1").update(`workbuddy-app-machine:${uid}`).digest("hex").slice(0, 8);
+  const traceId = uuidHex();
+  const spanId = uuidHex().slice(0, 16);
+  const clientReqId = `sse_${Math.floor(ctx.now())}_${uuidHex().slice(0, 5)}`;
+  const sessionId = randomUUID();
+  const promptId = randomUUID();
+
+  const acpBody = {
+    initialize: {
+      jsonrpc: "2.0",
+      id: 0,
+      method: "initialize",
+      params: {
+        protocolVersion: 1,
+        clientInfo: { name: "WorkBuddyApp", version: APP_VERSION },
+      },
+    },
+    sessionNew: {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "session/new",
+      params: {
+        _meta: {
+          "codebuddy.ai": {
+            telemetryClientInfo: {
+              ideType: "WorkBuddy_APP",
+              ideName: "app_cloud",
+              ideVersion: APP_VERSION,
+              extName: "WorkBuddy_APP",
+              extVersion: APP_VERSION,
+              machineId,
+              userId: uid,
+            },
+          },
+        },
+        cwd: "/workspace",
+        mcpServers: [],
+      },
+    },
+    prompt: {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "session/prompt",
+      params: {
+        sessionId,
+        prompt: [{ type: "text", text: '你只需要回复"Hi"' }],
+        _meta: {
+          clientMessageId: promptId,
+          userPromptMessageId: promptId,
+        },
+      },
+    },
+  };
+
+  await ctx.breathe();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error("app sse timeout")), APP_STREAM_TIMEOUT_MS);
+  const onParentAbort = () => ctrl.abort(ctx.signal?.reason);
+  ctx.signal?.addEventListener?.("abort", onParentAbort, { once: true });
+
+  try {
+    const doFetch = () =>
+      ctx.fetch(`${boxUrl}/acp/bootstrap?includeUserEcho=true`, {
+        method: "POST",
+        headers: {
+          ...buildAppBaseHeaders(uid, clientReqId),
+          Accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${boxToken}`,
+          "X-Client-Request-Id": clientReqId,
+          "X-Span-Id": spanId,
+          traceparent: `00-${traceId}-${spanId}-01`,
+        },
+        body: JSON.stringify(acpBody),
+        signal: ctrl.signal,
+      });
+    const res = await (ctx.spacer ? ctx.spacer.run(doFetch) : doFetch());
+    if (!res || res.status < 200 || res.status >= 300) {
+      if (log) log(`   ⚠️ App 云端对话 HTTP ${res?.status ?? 0}`);
+      return { ok: false };
+    }
+    let reachedEndTurn = false;
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          if (/"stopReason"\s*:\s*"end_turn"/.test(buf)) {
+            reachedEndTurn = true;
+            await reader.cancel().catch(() => {});
+            break;
+          }
+          if (buf.length > 65536) buf = buf.slice(-16384);
+        }
+      } catch (e) {
+        if (!reachedEndTurn) throw e;
+      }
+    } else if (typeof res.text === "function") {
+      const text = await res.text();
+      reachedEndTurn = /"stopReason"\s*:\s*"end_turn"/.test(String(text ?? ""));
+    }
+    if (!reachedEndTurn && log) {
+      log("   ⚠️ App 云端对话未收到 end_turn 结束标记");
+    }
+    return { ok: reachedEndTurn };
+  } catch (e) {
+    if (log) log(`   ⚠️ App 云端对话异常: ${String(e?.message ?? e).slice(0, 100)}`);
+    return { ok: false };
+  } finally {
+    clearTimeout(timer);
+    ctx.signal?.removeEventListener?.("abort", onParentAbort);
+  }
+}
 
 // ---- 活动清单（hub CAMPAIGN_SPECS 逐字拷贝：code/label/page/tasks 的
 // task/label/kind/times/expert_id/expert_name/skill_id/skill_name/case_id/credit
@@ -683,6 +881,9 @@ async function campaignFire(acct, spec, task, opts = {}, log = null) {
   const page = spec.page ?? {};
   const now = ctxOf(opts).now();
   if (kind === "app") {
+    if (opts.campaignApp === true) {
+      return appChat(acct, opts, log);
+    }
     if (log) log(`   ⏳ ${task.label}: 需手机端 App 登录后与 AI 对话一次，脚本不伪造`);
     return { ok: false, notForged: true };
   }
@@ -876,11 +1077,14 @@ export async function runCampaignTasks(acct, opts = {}) {
       }
       let current = row.progress || 0;
       const kind = taskSpec.kind;
-      if (kind === "app") {
-        // 只提示、不伪造（campaignFire 的 app 分支日志 + 进度提示）
+      if (kind === "app" && opts.campaignApp !== true) {
+        // 默认只提示、不伪造（须显式开启 campaignApp 才发起真实云端对话）
         emit(`   ⏳ ${label}: 需手机端 App 登录后与 AI 对话一次，脚本不伪造`);
         emit(`   ⏳ ${label}: 尚未完成（${current}/${target}），真机完成后重跑会自动领奖`);
         continue;
+      }
+      if (kind === "app") {
+        emit(`   📱 ${label}: 已开启「App 云端对话」，发起一次真实云端对话...`);
       }
       if (kind === "desktop") {
         const r = await campaignFire(acct, spec, taskSpec, opts, emit);

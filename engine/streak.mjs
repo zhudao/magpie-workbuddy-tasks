@@ -239,6 +239,8 @@ export async function fetchStreakState(acct, opts = {}) {
   if (st.restricted) {
     return { ...base, ok: false, error: st.msg || "账号已被风控限制", restricted: true };
   }
+  const numOrNull = (v) =>
+    v === null || v === undefined || v === "" ? Number.NaN : Number(v);
   if (st.ok) {
     okCount += 1;
     base.days = Number(st.data?.streak?.days ?? 0) || 0;
@@ -252,14 +254,37 @@ export async function fetchStreakState(acct, opts = {}) {
     base.nextTier = String(st.data?.streak?.next_tier ?? "").trim();
     // null/undefined/空串是「上游没给」—— Number(null)===0 会把缺失误读成 0，
     // 先剔掉再转数字（0 是合法值，不能误伤）
-    const numOrNull = (v) =>
-      v === null || v === undefined || v === "" ? Number.NaN : Number(v);
     const ntr = numOrNull(st.data?.streak?.next_tier_remaining);
     base.nextTierRemaining = Number.isFinite(ntr) ? ntr : null;
     const rd = numOrNull(st.data?.redemption_status?.remaining_days);
     base.remainingDays = Number.isFinite(rd) ? rd : null;
   } else {
     errText = st.msg || `HTTP ${st.status ?? 0}`;
+  }
+
+  // 1b) 档位状态回退源：当主接口 redemption_status 未给出任意档位状态时，
+  //     查 /v2/activity/growth/redeem/summary（starter_status/advanced_status/legendary_status）。
+  if (st.ok && base.tiers.every((t) => !t.status)) {
+    await ctx.breathe();
+    const rsFb = await callJSON(acct, "chat", chatUrl(opts) + "/v2/activity/growth/redeem/summary", { method: "GET" }, opts);
+    if (rsFb.restricted) {
+      return { ...base, ok: false, error: rsFb.msg || "账号已被风控限制", restricted: true };
+    }
+    if (rsFb.ok && rsFb.data && typeof rsFb.data === "object") {
+      const fbMap = {
+        "7d": rsFb.data.starter_status,
+        "14d": rsFb.data.advanced_status,
+        "28d": rsFb.data.legendary_status,
+      };
+      base.tiers = base.tiers.map((t) => ({
+        ...t,
+        status: t.status || String(fbMap[t.tier] ?? ""),
+      }));
+      if (base.remainingDays === null) {
+        const rd = numOrNull(rsFb.data.remaining_days);
+        if (Number.isFinite(rd)) base.remainingDays = rd;
+      }
+    }
   }
 
   // 2) 连登日历（365 天，真机 cells 全量一年 + data.today 是服务端今天，2026-11-16
@@ -487,12 +512,32 @@ export async function runStreakSteward(acct, opts = {}) {
     }
   }
 
-  // 2) 新手礼包 / 活动补偿（计费域）：业务拒绝（「已领取过」等）静默；只有
-  //    code === 0 且 credit > 0 才计入 actions.gifts。
+  // 2) 新手礼包 / 活动补偿（计费域）：先预检 compensation-status，确认存在
+  //    active && !claimed && credit_num > 0 才发 claim-compensation，避免无效写入；
+  //    业务拒绝（「已领取过」等）静默，只有 code === 0 且 credit > 0 才计入 actions.gifts。
   for (const gift of [
     { key: "claim-gift", name: "新手礼包" },
     { key: "claim-compensation", name: "活动补偿" },
   ]) {
+    if (gift.key === "claim-compensation") {
+      await ctx.breathe();
+      const cs = await callJSON(
+        acct, "billing", billUrl(opts) + "/billing/meter/compensation-status",
+        { method: "POST", body: "{}" },
+        opts,
+      );
+      if (cs.restricted) {
+        return { ok: false, earned, restricted: true, streak: state, logs, actions };
+      }
+      if (cs.ok) {
+        const active = Boolean(cs.data?.active);
+        const claimed = Boolean(cs.data?.claimed);
+        const creditNum = Number(cs.data?.credit_num ?? cs.data?.credit ?? 0) || 0;
+        if (!active || claimed || creditNum <= 0) continue;
+      } else if (cs.status !== 404) {
+        continue;
+      }
+    }
     await ctx.breathe();
     const res = await callJSON(
       acct, "billing", billUrl(opts) + `/billing/meter/${gift.key}`,
