@@ -1,5 +1,6 @@
 // runner.mjs —— 跨账号批量编排：job 状态与日志、全局并发闸门、403/11140 冻结
-//（freeze/frozen/unfreeze）、token 临期刷新 + 原子回写（CONTRACT §2/§10.5、铁律 3/4）。
+//（freeze/frozen/unfreeze）、只读消费 access token（CONTRACT §2/§10.5、铁律 3/4，
+// Issue #20：不刷新 refresh token、不回写 plugin-auth.json，统一由 workbuddy-auth 续期）。
 // 每个账号开跑之前先做一次「每日活跃」上报（engine/daily.mjs，点亮成长中心
 // 连登；幂等键 uid→北京日，失败只记日志不阻断腿）。
 //
@@ -22,7 +23,7 @@
 
 import { runBuddyOpen } from "./buddy.mjs";
 import { isCampaignActivityCode, runCampaignTasks } from "./campaign.mjs"; // 运营活动任务腿（CONTRACT §11.1）
-import { DEFAULT_GAP_MS, REFRESH_LEAD_MS } from "./constants.mjs";
+import { DEFAULT_GAP_MS } from "./constants.mjs";
 import { reportDailyActivity } from "./daily.mjs"; // 每日活跃（点亮成长中心连登，CONTRACT §7）
 import { uuidHex } from "./fingerprint.mjs";
 import { runMiniProgramTasks, isMPCode } from "./miniprogram.mjs"; // 小程序链式任务腿（CONTRACT §7）
@@ -31,7 +32,7 @@ import { accountGapMs } from "./schedule.mjs";
 import { eligibleAccounts } from "./store.mjs";
 import { runGrowthTasks } from "./tasks.mjs";
 import { runCatTravel, runNightTask } from "./travel.mjs";
-import { clock, refreshAccount } from "./upstream.mjs";
+import { clock } from "./upstream.mjs";
 
 // 腿顺序（CONTRACT §11.1）：campaign 独立于成长体系（独立的 /portal/activity/*
 // 契约），排在 mp 之后、streak 之前；runner 与 daemon 的 LEGS 同序。
@@ -249,39 +250,46 @@ export class JobRunner {
     return eligible;
   }
 
-  // 铁律 3：access 临期就刷新，并原子回写 plugin-auth.json，保证社区插件与
-  // 我们用的是同一对 token（refresh 轮换不互踢）。
-  async _maybeRefresh(acct, job, logFn) {
-    if (!acct.refresh || !acct.expires) return;
-    if (acct.expires - this._now() > REFRESH_LEAD_MS) return;
-    const res = await refreshAccount(acct, {
-      fetch: this.opts.fetch,
-      now: this.opts.now,
-      sleep: this.opts.sleep,
-      env: this.opts.env,
-      base: this.opts.base,
-      bases: this.opts.bases,
-      // 铁律 4：刷新请求也是上游调用 —— 带上全局节流器（daemon 注入的唯一
-      // 实例），与快照刷新/手动操作/job 腿共用同一份「上次放行时刻」。
-      ...(this.opts.spacer ? { spacer: this.opts.spacer } : {}),
-      log: logFn,
-      leg: "refresh",
-    });
-    if (res.ok) {
-      Object.assign(acct, res.patch);
-      if (typeof this.opts.saveRefresh === "function") {
-        try {
-          await this.opts.saveRefresh(acct.key, res.patch);
-          job.log.push(`· [${acct.uid}] access token 临期，已刷新并回写 plugin-auth.json`);
-        } catch (err) {
-          job.log.push(`! [${acct.uid}] 刷新成功但回写失败: ${String(err?.message || err)}`);
-        }
-      } else {
-        job.log.push(`· [${acct.uid}] access token 临期，已刷新（未配置回写）`);
-      }
-    } else {
-      job.log.push(`! [${acct.uid}] 刷新失败: ${res.reason}（继续用现有 token）`);
+  // 单账号开跑前（多账号长任务途中）从 loadAccounts 只读刷新该账号的最新 access /
+  // expires：若 workbuddy-auth 已在磁盘上完成续期，本轮无需误判过期跳过；绝不写盘、
+  // 绝不触碰 refresh 端点（Issue #20）。
+  async _reloadAccount(acct) {
+    if (typeof this.opts.loadAccounts !== "function") return;
+    try {
+      const latest = await this.opts.loadAccounts();
+      const match = (latest ?? []).find(
+        (a) => (acct.key && a.key === acct.key) || (acct.uid && a.uid === acct.uid),
+      );
+      if (!match) return;
+      acct.access = match.access;
+      acct.expires = match.expires;
+      if (match.refreshExpiresAt !== undefined) acct.refreshExpiresAt = match.refreshExpiresAt;
+      if (match.domain) acct.domain = match.domain;
+      if (match.tokenType) acct.tokenType = match.tokenType;
+      if (match.nickname) acct.nickname = match.nickname;
+    } catch {
+      // 重读失败不阻断，沿用启动时读到的账号对象
     }
+  }
+
+  // 铁律 3（单一刷新者策略，Issue #20）：tasks 只使用 access token，绝不自行刷新
+  // refresh token；access 缺失或已过期时跳过该账号，等待 workbuddy-auth 续期后下一轮再试。
+  _accessState(acct) {
+    const access = String(acct?.access ?? "").trim();
+    if (!access) {
+      return {
+        ok: false,
+        reason: "无 access token（tasks 不刷新，等待 workbuddy-auth 登录/续期）",
+      };
+    }
+    const expires = Number(acct?.expires) || 0;
+    if (expires > 0 && expires - this._now() <= 0) {
+      return {
+        ok: false,
+        reason: "access token 已过期（tasks 不刷新 refresh token，等待 workbuddy-auth 续期后下一轮再试）",
+      };
+    }
+    return { ok: true, reason: "" };
   }
 
   // 小程序次日锁（CONTRACT §7）的引擎注入件：daemon 可选提供 mpLockedCodes/
@@ -372,7 +380,16 @@ export class JobRunner {
         }
       };
 
-      await this._maybeRefresh(acct, job, logFn);
+      // 多账号长任务途中只读重读磁盘上的最新 access/expires，衔接 workbuddy-auth
+      // 刚完成的续期，避免误判已过期跳过（ai === 0 刚在 _resolveAccounts 读过）。
+      if (ai > 0) await this._reloadAccount(acct);
+
+      const accessState = this._accessState(acct);
+      if (!accessState.ok) {
+        this._step(job, acct, job.spec.legs[0], "skip", accessState.reason);
+        job.log.push(`· [${acct.uid}] 跳过：${accessState.reason}`);
+        continue;
+      }
 
       // 每日活跃（CONTRACT §7）：每个账号每个北京日一条 chat 事件（计费域），
       // 点亮成长中心连登。无论本 job 跑哪些腿都先打这一条；跳过/失败只记日志，

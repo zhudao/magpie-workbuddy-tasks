@@ -12,7 +12,6 @@ import {
   CHAT_BASE,
   CHAT_FALLBACK_BASE,
   DEFAULT_GAP_MS,
-  REFRESH_PATH,
   WEB_BASE,
 } from "./constants.mjs";
 
@@ -525,64 +524,14 @@ async function callJSONInto(acct, kind, url, init = {}, opts = {}, ctx = ctxOf(o
   };
 }
 
-// ---- token 刷新（wb_accounts.Account._refresh_locked + magpie merge 口径）--
-// POST {chat} + engine/constants.REFRESH_PATH（字面值只在 constants.mjs）；
-// 头 X-Refresh-Token / X-Auth-Refresh-Source: workbuddy / X-Domain；响应
-// data.accessToken（可能嵌套 data.data），refreshToken 轮换时一并带回。
-// 调用方（runner）负责原子回写 plugin-auth.json（铁律 3：单一凭据血统）。
-// opts.spacer（可选）：刷新请求也是上游调用，同样先经全局节流器对齐 ——
-// 否则「临期刷新」会绕开铁律 4 贴着别的路径发出。
+// ---- token 刷新已禁用（Issue #20：单一刷新者策略）----------------------------
+// WorkBuddy 的 refresh token 为轮换制：同机由 magpie 宿主的 workbuddy-auth 独占
+// 刷新；tasks 独立进程绝不触碰 refresh 端点，也不回写 plugin-auth.json，避免并发
+// 双花同一把 refresh token 触发 12153 invalid_grant: refresh token revoked 导致
+// 整号撤销。保留导出仅作向后兼容与硬闸门：任何调用均零网络、零读 refresh。
 export async function refreshAccount(acct, opts = {}) {
-  if (opts.spacer) return opts.spacer.run(() => refreshAccountInto(acct, opts));
-  return refreshAccountInto(acct, opts);
-}
-
-async function refreshAccountInto(acct, opts = {}) {
-  const now = opts.now ?? clock.now;
-  const fetchImpl = opts.fetch ?? globalThis.fetch;
-  const step = stepOf(opts, acct);
-  if (!acct?.refresh) return { ok: false, reason: "no refresh token" };
-  const url = chatBase(opts) + REFRESH_PATH;
-  const env = opts.env ?? globalThis.process?.env ?? {};
-  const mustCheckUpstream = opts.enforceUpstreamAllowlist === true || fetchImpl === globalThis.fetch;
-  if (mustCheckUpstream && !isAllowedUpstreamUrl(url, env)) {
-    const reason = "安全限制：拒绝向上游白名单以外的地址发送 refresh token";
-    step("fail", reason);
-    return { ok: false, reason };
-  }
-  try {
-    const res = await fetchImpl(url, {
-      method: "POST",
-      headers: identity.refreshHeaders(acct),
-      body: "{}",
-      signal: opts.signal,
-    });
-    const text = await res.text();
-    let env = {};
-    try {
-      env = JSON.parse(text);
-    } catch {}
-    let data = env.data ?? {};
-    data = data.data ?? data; // 响应可能嵌套 data.data
-    const access = data.accessToken;
-    const okStatus = res.status >= 200 && res.status < 300;
-    if (!okStatus || !access) {
-      step("fail", `refresh HTTP ${res.status} ${env.msg || ""}`);
-      return { ok: false, reason: env.msg || `HTTP ${res.status}` };
-    }
-    const patch = { access };
-    if (data.refreshToken) patch.refresh = data.refreshToken;
-    const expires =
-      data.expiresAt > 0 ? data.expiresAt : data.expiresIn > 0 ? now() + data.expiresIn * 1000 : 0;
-    if (expires) patch.expires = expires;
-    if (data.refreshExpiresAt > 0) patch.refreshExpiresAt = data.refreshExpiresAt;
-    else if (data.refreshExpiresIn > 0) patch.refreshExpiresAt = now() + data.refreshExpiresIn * 1000;
-    if (data.domain) patch.domain = data.domain;
-    if (data.tokenType) patch.tokenType = data.tokenType;
-    step("ok", "refresh 刷新成功");
-    return { ok: true, patch };
-  } catch (err) {
-    step("fail", `refresh 网络错误 (${String(err?.message || err)})`);
-    return { ok: false, reason: String(err?.message || err) };
-  }
+  const reason =
+    "refresh disabled by policy（Issue #20）：tasks 不刷新 refresh token，等待 workbuddy-auth 续期";
+  stepOf(opts, acct)("fail", reason);
+  return { ok: false, disabled: true, reason };
 }

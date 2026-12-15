@@ -1,5 +1,23 @@
 # 更新日志
 
+## 0.4.13 — 2026-12-14
+
+**彻底修复 `daemon.mjs` 与 `workbuddy-auth` 并发消耗同一把轮换 refresh token 触发 `12153 invalid_grant: refresh token revoked` 导致整号撤销的问题（closes #20）**。
+
+### 修（单一刷新者策略，#20）
+
+- **tasks 守护进程彻底禁用 refresh token 刷新，统一由 `workbuddy-auth` 独占续期**：
+  - `engine/identity.mjs`：移除 `refreshHeaders()`，生产代码不再构造 `X-Refresh-Token` / `X-Auth-Refresh-Source` 请求头。
+  - `engine/upstream.mjs`：移除 `refreshAccountInto()`，将 `refreshAccount()` 收口为硬闸门——任何调用均零网络、零读 refresh，立即记 `fail` 日志并返回 `{ ok: false, disabled: true, reason }`。
+  - `engine/runner.mjs`：移除 `_maybeRefresh()` 与 `REFRESH_LEAD_MS`；改为 `_accessState()` 检查——仅消费 `access` token，无 `access` 或已过期时整账号记 `skip` 并跳过（同时跳过 `daily` 上报，不发无效 401 请求），等待 `workbuddy-auth` 续期后下一轮再试。
+  - `engine/runner.mjs`：新增多账号长任务途中只读重读磁盘凭据 `_reloadAccount()`——进入后续账号前从 `loadAccounts` 重新读取最新 `access` / `expires`，自动衔接 `workbuddy-auth` 刚完成的续期，避免长任务途中误判已过期跳过。
+  - `daemon.mjs`：`runnerCtx.saveRefresh` 改为硬拒绝（记日志并抛 `WB_REFRESH_DISABLED`），绝不再因刷新回写 `plugin-auth.json`。
+  - `engine/constants.mjs` / `engine/store.mjs` / `docs/CONTRACT.md`：标注旧刷新常量与 `saveAccountRefresh` 为 `@deprecated`（生产代码零调用），契约铁律 3 升级为「单一刷新者策略」。
+
+### 自查
+
+- 全量测试 **751** 项用例（93 suites）全部通过（新增 `tests/issue20-no-refresh-double-spend.test.mjs` 静态防线 + 运行时硬闸门 + `_accessState` 四用例 + 多账号长任务磁盘重读回归；同步更新 `tests/identity.test.mjs`、`tests/upstream.test.mjs`、`tests/upstream-spacer.test.mjs`、`tests/runner.test.mjs`、`tests-e2e/full-loop.test.mjs`、`tests-shell/security-csrf-rebinding.test.mjs`），并在 NAS Magpie 容器 `magpie-bun 1.4.5` 实机验证守护进程就绪、任务执行及 `plugin-auth.json` 零回写。
+
 ## 0.4.12 — 2026-12-13
 
 **修复非 `127.0.0.1` 监听地址下每 30 秒重复拉起守护进程触发 OOM 的致命问题（closes #19），并同步国内版任务解锁、状态预检与 `5.12.3` 指纹升级**。

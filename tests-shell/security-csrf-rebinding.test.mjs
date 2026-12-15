@@ -283,8 +283,9 @@ describe("问题一防线：CSRF + 改写上游域名窃取 Token 全部阻断",
       enforceUpstreamAllowlist: true,
     })
     assert.equal(r2.ok, false)
-    assert.match(r2.reason, /安全限制/)
-    assert.equal(called, 0, "未过白名单时绝不能调用 fetch 外带 Refresh Token")
+    assert.equal(r2.disabled, true)
+    assert.match(r2.reason, /refresh disabled by policy/i)
+    assert.equal(called, 0, "refreshAccount 已策略禁用，绝不能调用 fetch 外带 Refresh Token")
   })
 })
 

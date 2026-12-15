@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
+import * as identity from "../engine/identity.mjs";
 import {
   billingHeaders,
   chatHeaders,
   domainOf,
-  refreshHeaders,
   uuid7Hex,
   webHeaders,
 } from "../engine/identity.mjs";
@@ -123,12 +123,12 @@ test("webHeaders：领奖回退的浏览器形态（x-client-platform 小写、X
   assert.match(h["User-Agent"], /^Mozilla\/5\.0 \(Windows NT 10\.0; Win64; x64\).*Chrome\/138\.0\.7204\.251/);
 });
 
-test("refreshHeaders：X-Refresh-Token / X-Auth-Refresh-Source: workbuddy / X-Domain", () => {
-  const h = refreshHeaders(makeAcct({ refresh: "rt-1", domain: "copilot.tencent.com" }));
-  assert.equal(h["X-Refresh-Token"], "rt-1");
-  assert.equal(h["X-Auth-Refresh-Source"], "workbuddy"); // cn 分支
-  assert.equal(h["X-Domain"], "copilot.tencent.com");
-  assert.equal(h["X-User-Id"], "u-12345678");
+test("Issue #20：identity 不导出 refreshHeaders，不构造 X-Refresh-Token", () => {
+  assert.equal("refreshHeaders" in identity, false);
+  const acct = makeAcct({ refresh: "rt-secret" });
+  for (const h of [chatHeaders(acct), billingHeaders(acct), webHeaders(acct)]) {
+    assert.equal(Object.keys(h).some((k) => k.toLowerCase() === "x-refresh-token"), false);
+  }
 });
 
 test("domainOf：空 domain 回落 copilot.tencent.com", () => {

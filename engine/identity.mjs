@@ -1,4 +1,5 @@
-// identity.mjs —— 三套出站请求头构造：chat / billing / web（+ 刷新）。
+// identity.mjs —— 三套出站请求头构造：chat / billing / web。
+// （单一刷新者策略，Issue #20：tasks 不刷新 refresh token，绝不构造 X-Refresh-Token。）
 //
 // 移植自 wb_identity.build_identity_headers 的**桌面端国内版分支**（成长任务
 // 全部走 product=workbuddy、realm=cn 的桌面身分）与 wb_accounts.Account.headers
@@ -23,7 +24,6 @@ import {
   CN_ORIGIN,
   DESKTOP_UA_CN,
   DESKTOP_VERSION_CN,
-  REFRESH_SOURCE_CN,
   WEB_BASE,
   WEB_UA,
 } from "./constants.mjs";
@@ -167,24 +167,4 @@ export function webHeaders(acct) {
     "X-User-Id": String(acct?.uid ?? ""),
     "X-Domain": WEB_BASE,
   };
-}
-
-// ---- 刷新头（wb_accounts.Account._refresh_locked 的 CN 头族）--------------
-export function refreshHeaders(acct) {
-  const headers = {
-    "Content-Type": "application/json",
-    Accept: "application/json, text/plain, */*",
-    "X-Requested-With": "XMLHttpRequest",
-    "User-Agent": BILLING_UA_CN,
-    Origin: CN_ORIGIN,
-    Referer: CN_ORIGIN + "/",
-    "X-Refresh-Token": String(acct?.refresh ?? ""),
-    "X-Auth-Refresh-Source": REFRESH_SOURCE_CN,
-    "X-User-Id": String(acct?.uid ?? ""),
-    "X-Domain": domainOf(acct),
-    "X-CodeBuddy-Request": "1",
-    "Accept-Language": "zh-CN",
-  };
-  if (acct?.enterpriseId) headers["X-Enterprise-Id"] = String(acct.enterpriseId);
-  return headers;
 }

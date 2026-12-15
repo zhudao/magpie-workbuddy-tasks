@@ -35,12 +35,11 @@ export const BILLING_UA_CN = `WorkBuddy/${DESKTOP_VERSION_CN}`;
 export const WEB_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.12.3 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36";
 
-// ---- 刷新 ------------------------------------------------------------------
-// 刷新端点路径。占位符 /v2/plugin/auth/token 是 hub / magpie 双方都在用的字面
-// 形态（网关侧替换），这里照抄，不要"修复"它。
+// ---- 刷新（@deprecated，Issue #20）-----------------------------------------
+// 单一刷新者策略：tasks 独立进程不再调用 refresh 端点，统一由 magpie 宿主的
+// workbuddy-auth 独占刷新，避免并发双花轮换 refresh token 触发 12153 整号撤销。
+// 常量仅保留作兼容导出，生产代码零引用。
 export const REFRESH_PATH = "/v2/plugin/auth/token/refresh";
-// 国内版刷新头（wb_accounts._refresh_locked：X-Auth-Refresh-Source 按 realm
-// 取值，cn 是 "workbuddy"，intl 才是 "plugin"）。
 export const REFRESH_SOURCE_CN = "workbuddy";
 
 // ---- 防风控节奏（铁律 4）----------------------------------------------------
@@ -78,7 +77,7 @@ export const NIGHT_POLL_ATTEMPTS = 4;
 // state/frozen.json 持久化），只有 /api/account/unfreeze 能解冻，绝不自动恢复。
 // 常量保留只为兼容既有 import（避免引用悬空），不再有任何运行时语义。
 export const RESTRICTED_COOLDOWN_MS = 7200_000;
-// access token 距到期还剩多久就先刷新（对齐 magpie 插件 LEAD_MS）。
+// **@deprecated（Issue #20）**：tasks 不再自行刷新 refresh token；保留常量仅兼容旧导入。
 export const REFRESH_LEAD_MS = 5 * 60 * 1000;
 
 // ---- 任务规格（wb_tasks.TASK_SPECS 逐字拷贝）--------------------------------

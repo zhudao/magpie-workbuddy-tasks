@@ -147,22 +147,25 @@ test("spacer：gap 可以是函数（daemon 传 () => settings.gapMs，改设置
   assert.equal(upstream.calls[2].start - upstream.calls[1].start, 1500);
 });
 
-// ---- C. refreshAccount（token 临期刷新）也过同一个 spacer ----------------------
+// ---- C. refreshAccount（Issue #20 硬禁用：零网络、不占 spacer 槽位）-----------
 
-test("spacer 覆盖 refreshAccount：刷新请求与上一次调用对齐 ≥gap；作为首调不空等", async () => {
+test("refreshAccount 硬禁用：不发上游、不消费 spacer 槽位", async () => {
   const clock = fakeClock(T0);
   const upstream = fakeUpstream(clock);
   const spacer = makeSpacer({ now: clock.now, sleep: clock.sleep, gap: 1000 });
 
-  // 首调是 refresh（runner._maybeRefresh 的形状）：上次放行时刻为空 → 立即放行
   const r1 = await refreshAccount(makeAcct({ refresh: "rt" }), pathOpts(clock, upstream, spacer));
-  assert.equal(r1.ok, true);
-  assert.equal(upstream.calls[0].start, T0);
+  assert.equal(r1.ok, false);
+  assert.equal(r1.disabled, true);
+  assert.equal(upstream.calls.length, 0);
+  assert.equal(spacer.peekLast(), null, "未发上游时不应污染 spacer 上次放行时刻");
 
-  // 另一路径刚打过上游 → 刷新必须对齐
   await callJSON(makeAcct(), "chat", "https://copilot.tencent.com/x", {}, pathOpts(clock, upstream, spacer));
-  await refreshAccount(makeAcct({ refresh: "rt" }), pathOpts(clock, upstream, spacer));
-  assertSpaced(upstream);
+  const r2 = await refreshAccount(makeAcct({ refresh: "rt" }), pathOpts(clock, upstream, spacer));
+  assert.equal(r2.ok, false);
+  assert.equal(r2.disabled, true);
+  assert.equal(upstream.calls.length, 1);
+  assert.equal(upstream.calls[0].start, T0);
 });
 
 // ---- D. 调用内的重试/回退也是「两次上游调用」 ----------------------------------

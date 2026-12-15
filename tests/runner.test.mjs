@@ -246,15 +246,15 @@ test("runner：freeze/unfreeze/frozen 的精确形状（注入时钟）", async 
   ]);
 });
 
-test("runner：token 临期 → 刷新 + 原子回写 + 内存合并", async () => {
+test("runner（Issue #20）：临期未过期照常用现有 access；已过期或无 access 跳过且绝不刷新/回写", async () => {
   const clock = fakeClock(DAY);
-  const backend = simpleBackend(clock, {
-    refreshTokens: [{ accessToken: "at-brand-new", refreshToken: "rt-brand-new", expiresAt: DAY + 3600_000 }],
-  });
+  const backend = simpleBackend(clock);
   const saved = [];
-  const acct = makeAcct({ expires: DAY + 60_000, refresh: "rt-old", access: "at-old" }); // 1 分钟后过期
+  const nearExp = makeAcct({ uid: "uid-near", key: "workbuddy#near", expires: DAY + 60_000, refresh: "rt-near", access: "at-near" }); // 1 分钟后过期，仍有效
+  const expired = makeAcct({ uid: "uid-exp", key: "workbuddy#exp", expires: DAY - 1000, refresh: "rt-exp", access: "at-exp" }); // 已过期
+  const noAccess = makeAcct({ uid: "uid-empty", key: "workbuddy#empty", expires: DAY + 3600_000, refresh: "rt-empty", access: "" }); // 无 access
   const runner = new JobRunner({
-    accounts: [acct],
+    accounts: [nearExp, expired, noAccess],
     now: clock.now,
     sleep: clock.sleep,
     fetch: backend.fetchImpl,
@@ -263,17 +263,24 @@ test("runner：token 临期 → 刷新 + 原子回写 + 内存合并", async () 
   const job = runner.start({ legs: ["travel"] });
   const done = await runner.wait(job.id);
   assert.equal(done.state, "done");
-  assert.equal(acct.access, "at-brand-new");
-  assert.equal(acct.refresh, "rt-brand-new");
-  assert.equal(acct.expires, DAY + 3600_000);
-  assert.equal(saved.length, 1);
-  assert.equal(saved[0].key, "workbuddy");
-  assert.equal(saved[0].patch.access, "at-brand-new");
-  assert.ok(done.log.some((l) => l.includes("回写")));
-  // 刷新请求确实发出（带 X-Refresh-Token）
-  const refreshCall = backend.calls.find((c) => c.path.endsWith("/refresh"));
-  assert.ok(refreshCall);
-  assert.equal(refreshCall.headers["X-Refresh-Token"], "rt-old");
+  assert.equal(saved.length, 0, "绝不调用 saveRefresh 回写 plugin-auth.json");
+  assert.equal(
+    backend.calls.some((c) => c.path.includes("/refresh") || c.headers["X-Refresh-Token"]),
+    false,
+    "绝不发出任何 refresh 请求",
+  );
+  // 临期但未过期：正常跑完
+  assert.equal(done.steps.find((s) => s.uid === "uid-near")?.state, "ok");
+  assert.equal(nearExp.access, "at-near");
+  // 已过期与无 access：整账号跳过且不发上游
+  const expStep = done.steps.find((s) => s.uid === "uid-exp");
+  assert.equal(expStep?.state, "skip");
+  assert.match(expStep?.detail || "", /access token 已过期/);
+  const emptyStep = done.steps.find((s) => s.uid === "uid-empty");
+  assert.equal(emptyStep?.state, "skip");
+  assert.match(emptyStep?.detail || "", /无 access token/);
+  assert.equal(backend.calls.some((c) => c.headers["X-User-Id"] === "uid-exp"), false);
+  assert.equal(backend.calls.some((c) => c.headers["X-User-Id"] === "uid-empty"), false);
 });
 
 test("runner：uids 过滤与 loadAccounts 注入", async () => {

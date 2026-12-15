@@ -12,7 +12,6 @@ import {
   webBase,
 } from "../engine/upstream.mjs";
 import { fakeClock, makeAcct } from "./helpers.mjs";
-import { REFRESH_PATH } from "../engine/constants.mjs";
 
 const RESP = (status, body) => ({ status, text: async () => JSON.stringify(body) });
 
@@ -291,40 +290,29 @@ test("makeCtx：breathe 保证自上次 breathe 至少间隔 ms（假时钟可�
   assert.equal(clock.time, 1_700_000_000_000 + 5500);
 });
 
-test("refreshAccount：POST {chat} + REFRESH_PATH（断言用常量，不抄字面值），头族与嵌套 data.data 都对", async () => {
+test("refreshAccount（Issue #20 硬闸门）：无论是否带 refreshToken 一律零网络拒绝", async () => {
   const calls = [];
-  const res = await refreshAccount(makeAcct({ refresh: "rt-old" }), {
+  const logs = [];
+  const spyFetch = async (url, init) => {
+    calls.push({ url, init });
+    return RESP(200, { code: 0, data: { accessToken: "should-not-happen" } });
+  };
+  const r1 = await refreshAccount(makeAcct({ refresh: "rt-old" }), {
     now: () => 1_700_000_000_000,
-    fetch: async (url, init) => {
-      calls.push({ url, init });
-      return RESP(200, {
-        code: 0,
-        data: { data: { accessToken: "at-new", refreshToken: "rt-new", expiresIn: 3600, refreshExpiresIn: 86400 } },
-      });
-    },
+    fetch: spyFetch,
+    log: (e) => logs.push(e),
   });
-  assert.equal(res.ok, true);
-  assert.equal(res.patch.access, "at-new");
-  assert.equal(res.patch.refresh, "rt-new");
-  assert.equal(res.patch.expires, 1_700_000_000_000 + 3600 * 1000);
-  assert.equal(res.patch.refreshExpiresAt, 1_700_000_000_000 + 86400 * 1000);
-  const call = calls[0];
-  assert.ok(call.url.endsWith(REFRESH_PATH), call.url);
-  assert.equal(new URL(call.url).host, "copilot.tencent.com");
-  assert.equal(call.init.method, "POST");
-  assert.equal(call.init.headers["X-Refresh-Token"], "rt-old");
-  assert.equal(call.init.headers["X-Auth-Refresh-Source"], "workbuddy");
-  assert.equal(call.init.headers["X-Domain"], "copilot.tencent.com");
-});
+  assert.equal(r1.ok, false);
+  assert.equal(r1.disabled, true);
+  assert.match(r1.reason, /refresh disabled by policy/i);
+  assert.equal(calls.length, 0, "硬闸门绝不能调用 fetch");
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].state, "fail");
 
-test("refreshAccount：无 refreshToken / 无 accessToken 时如实失败", async () => {
-  const noRefresh = await refreshAccount(makeAcct({ refresh: "" }), { fetch: async () => { throw new Error("should not be called"); } });
-  assert.equal(noRefresh.ok, false);
-  const bad = await refreshAccount(makeAcct({ refresh: "rt" }), {
-    fetch: async () => RESP(200, { code: 12153, msg: "refresh token failed" }),
-  });
-  assert.equal(bad.ok, false);
-  assert.match(bad.reason, /refresh token failed/);
+  const r2 = await refreshAccount(makeAcct({ refresh: "" }), { fetch: spyFetch });
+  assert.equal(r2.ok, false);
+  assert.equal(r2.disabled, true);
+  assert.equal(calls.length, 0);
 });
 
 // ---- init.replaceHeaders（CONTRACT §11.1）：头族替换通道的凭据红线 ------------------

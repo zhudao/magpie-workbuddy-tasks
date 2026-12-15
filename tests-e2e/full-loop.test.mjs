@@ -9,8 +9,8 @@
 // 覆盖：
 //   1. /api/accounts + /api/state：3 个 workbuddy* 条目，恰好 2 个可参与 OAuth
 //   2. /api/run → job：批量接取 → 逐任务点亮 → 领奖（顺序按假上游调用日志断言）
-//   3. 过期账号 refresh + 原子回写 plugin-auth.json（轮换 token、未知字段与
-//      其它 provider 条目原样保留 —— 读文件 diff）
+//   3. 过期账号跳过不刷新、不回写 plugin-auth.json（Issue #20 单一刷新者策略；
+//      模拟 workbuddy-auth 外部续期后下一轮立刻接上继续执行）
 //   4. 运行中第二个 /api/run 409；/api/stop 在步骤边界中止
 //   5. /api/state、/api/jobs、/api/history、SSE 零凭据泄漏（无 token 原文、无 Bearer）
 //   6. /api/history 记录该轮；job 结束后自动快照
@@ -78,7 +78,7 @@ const todayAt = (h, m = 0) => {
 const FAKE_START = todayAt(12, 0); // 正午：夜猫子白天诚实跳过；夜测再拨到 23:30
 
 const UID_OK = "u-hh1122"; // 健康 OAuth
-const UID_EXP = "u-oo3344"; // 过期 OAuth（走 refresh + 回写）
+const UID_EXP = "u-oo3344"; // 过期 OAuth（Issue #20：不自行刷新、跳过等待宿主续期）
 const KEY_EXP = "workbuddy#a1b2c3d4";
 
 // token 有效期相对「假时钟起点」取值：引擎的刷新判定走注入时钟，与真实
@@ -102,7 +102,7 @@ const authOriginal = {
     type: "oauth",
     access: "wb-access-EXPIRED-0002",
     refresh: "wb-refresh-EXPIRED-0002",
-    expires: FAKE_START - 3600_000, // 已过期 → 必须走 refresh + 回写
+    expires: FAKE_START - 3600_000, // 已过期 → 跳过，绝不刷 refresh、绝不写 plugin-auth.json
     accountId: "expired-owl",
     uid: UID_EXP,
     unknownFieldNumber: 42,
@@ -186,7 +186,6 @@ const stub = makeUpstreamStub(clock, {
 const daemonLogs = [];
 let h = null; // startDaemon 句柄
 let job1Id = null;
-let refreshRecord = null;
 
 const api = {
   base: () => `http://127.0.0.1:${h.port}`,
@@ -384,30 +383,31 @@ test("主回路：job 完成，步骤/结算/日志/上游调用顺序全部对�
   assert.equal(job.trigger, "manual", "/api/jobs 的 job 顶层 trigger");
   assert.equal(job.spec.trigger, "manual");
 
-  // 步骤：2 账号 × 3 腿，顺序固定 growth→travel→night；白天时段 night 诚实跳过（skip），其余 ok
+  // 步骤：UID_OK 3 腿（growth ok、travel ok、night skip）；UID_EXP access 已过期 → 整账号 1 行 skip
   assert.deepEqual(
     job.steps.map((s) => `${s.uid}:${s.leg}`),
-    [`${UID_OK}:growth`, `${UID_OK}:travel`, `${UID_OK}:night`, `${UID_EXP}:growth`, `${UID_EXP}:travel`, `${UID_EXP}:night`],
+    [`${UID_OK}:growth`, `${UID_OK}:travel`, `${UID_OK}:night`, `${UID_EXP}:growth`],
   );
   for (const s of job.steps) {
-    assert.equal(s.state, s.leg === "night" ? "skip" : "ok", `${s.uid}/${s.leg}: ${s.detail}`);
+    const wantState = s.uid === UID_EXP || s.leg === "night" ? "skip" : "ok";
+    assert.equal(s.state, wantState, `${s.uid}/${s.leg}: ${s.detail}`);
   }
+  assert.match(job.steps.find((s) => s.uid === UID_EXP).detail, /access token 已过期/);
 
-  // 结算：u-hh 成长 300+100+200+100+100+旅行20=820；u-oo 成长 100；共 920。
+  // 结算：u-hh 成长 300+100+200+100+100+旅行20=820；u-oo 过期跳过，共 820。
   // tasksLit 5→4：每日活跃（CONTRACT §7，每个账号 job 开始前的固定动作）先发
   // 一条 chat 事件把 u-hh 的 first_buddy 提前点亮成 completed，growth 腿直接
   // 领奖（claimed 数不变、lit 少 1）。
-  assert.equal(job.totals.credit, 920);
+  assert.equal(job.totals.credit, 820);
   assert.equal(job.totals.tasksLit, 4);
-  assert.equal(job.totals.tasksClaimed, 6);
+  assert.equal(job.totals.tasksClaimed, 5);
 
-  // 每日活跃：两账号各一条 chat 事件、打计费域、含 userId、先于成长腿任何调用。
-  // 计费域是唯一可靠的判别口径（腿内的 chat_5 点亮事件同为 chat_request_send，
-  // 但走 chat 域 copilot.tencent.com）。
+  // 每日活跃：仅健康账号发一条 chat 事件、打计费域、含 userId、先于成长腿任何调用；
+  // 过期账号在每日活跃之前已被跳过，零无效 401 上游调用。
   const dailyCalls = stub.calls.filter((x) => x.host === "www.codebuddy.cn" && x.path === "/v2/report");
-  assert.equal(dailyCalls.length, 2, "两账号各一条每日活跃（计费域 /v2/report）");
+  assert.equal(dailyCalls.length, 1, "仅健康账号一条每日活跃（计费域 /v2/report）");
   const dailyReps = dailyCalls.map((x) => x.body?.[0]).filter(Boolean);
-  assert.equal(dailyReps.length, 2);
+  assert.equal(dailyReps.length, 1);
   for (const ev of dailyReps) {
     assert.equal(ev.eventCode, "chat_request_send", "每日活跃 = 一条 chat 事件");
     assert.ok(ev.userId, "每日活跃事件含 userId");
@@ -419,11 +419,12 @@ test("主回路：job 完成，步骤/结算/日志/上游调用顺序全部对�
   );
   assert.ok(job.log.some((l) => l.includes("每日活跃：已上报")), "每日活跃日志");
 
-  // 人读日志：批量接取、已接取 5 个、过期账号回写
+  // 人读日志：批量接取、已接取 5 个、过期账号跳过（绝不刷新/回写）
   const logText = job.log.join("\n");
   assert.ok(logText.includes("正在批量接取"));
   assert.ok(logText.includes("已接取 5 个任务"));
-  assert.ok(logText.includes("回写 plugin-auth.json"), "过期账号应刷新并回写");
+  assert.ok(logText.includes("access token 已过期"), "过期账号应跳过并说明等待 workbuddy-auth 续期");
+  assert.ok(!logText.includes("回写 plugin-auth.json"), "绝不应出现回写 plugin-auth.json");
   assert.ok(logText.includes("23:00-08:00"), "夜猫子白天诚实跳过");
 
   // ---- 上游调用顺序（假上游按到达顺序记录） ----
@@ -492,36 +493,30 @@ test("主回路：job 完成，步骤/结算/日志/上游调用顺序全部对�
   }
   assert.ok(!c.some((x) => x.uid === "apikey-6688"), "API key 账号绝不参与任务");
 
-  // 刷新请求本身：X-Refresh-Token / X-Auth-Refresh-Source 逐字对齐 §7
-  refreshRecord = stub.refreshes.find((x) => x.uid === UID_EXP);
-  assert.ok(refreshRecord, "过期账号应发出刷新请求");
-  assert.equal(refreshRecord.sentRefresh, "wb-refresh-EXPIRED-0002");
-  assert.equal(refreshRecord.source, "workbuddy");
-  assert.ok(!stub.refreshes.some((x) => x.uid === UID_OK), "健康账号不刷新");
+  // Issue #20 单一刷新者策略：全链路零 refresh 请求，过期账号零上游调用
+  assert.equal(stub.refreshes.length, 0, "tasks 守护进程绝不发出 refresh token 请求");
+  assert.ok(!c.some((x) => x.uid === UID_EXP), "access 已过期的账号不应发出任何上游调用");
 });
 
-test("铁律 3：过期账号的新 token 原子回写 plugin-auth.json（diff 读回断言）", () => {
-  assert.ok(refreshRecord, "前置：刷新已发生");
-  const after = JSON.parse(readFileSync(authPath, "utf8"));
+test("铁律 3（Issue #20）：tasks 永不回写 plugin-auth.json；宿主续期后下一轮自动恢复", async () => {
+  const afterText = readFileSync(authPath, "utf8");
+  const wantText = JSON.stringify(authOriginal, null, 2) + "\n";
+  assert.equal(afterText, wantText, "plugin-auth.json 必须逐字节保持原样，tasks 不得回写");
 
-  const exp = after[KEY_EXP];
-  assert.equal(exp.access, refreshRecord.issued.accessToken, "access 换成轮换结果");
-  assert.equal(exp.refresh, refreshRecord.issued.refreshToken, "refresh 轮换后回写（不互踢社区插件）");
-  assert.equal(exp.expires, refreshRecord.issued.expiresAt);
-  assert.equal(exp.refreshExpiresAt, refreshRecord.issued.refreshExpiresAt);
-  // 未知字段与账号自身字段保留
-  assert.equal(exp.type, "oauth");
-  assert.equal(exp.accountId, "expired-owl");
-  assert.equal(exp.unknownFieldNumber, 42);
-  assert.equal(exp.unknownFieldText, "preserve-me");
+  // 模拟 magpie 宿主的 workbuddy-auth 完成续期写回 plugin-auth.json
+  const renewed = structuredClone(authOriginal);
+  renewed[KEY_EXP].access = "wb-access-ROTATED-BY-HOST-0002";
+  renewed[KEY_EXP].refresh = "wb-refresh-ROTATED-BY-HOST-0002";
+  renewed[KEY_EXP].expires = FAKE_START + 30 * DAY;
+  writeFileSync(authPath, JSON.stringify(renewed, null, 2) + "\n");
 
-  // 兄弟条目一个字节都不动
-  assert.deepEqual(after.workbuddy, authOriginal.workbuddy, "健康账号条目不变");
-  assert.equal(after.workbuddy.access, "wb-access-HEALTHY-0001");
-  assert.deepEqual(after["workbuddy#yyy777"], authOriginal["workbuddy#yyy777"]);
-  assert.deepEqual(after["another-provider-inc"], authOriginal["another-provider-inc"]);
-  assert.deepEqual(after["workbuddy-tasks"], authOriginal["workbuddy-tasks"]);
-  assert.deepEqual(Object.keys(after), Object.keys(authOriginal), "顶层键序不变");
+  const r = await api.json(api.post("/api/run", { uids: [UID_EXP], legs: ["growth", "travel"] }));
+  assert.equal(r.status, 200);
+  const job2 = await waitJobDone(r.data.job.id);
+  assert.equal(job2.state, "done");
+  assert.equal(job2.totals.credit, 100, "宿主续期后下一轮立刻领取 UID_EXP 的 100 积分");
+  assert.equal(stub.refreshes.length, 0, "全程仍零 refresh 请求");
+  assert.equal(readFileSync(authPath, "utf8"), JSON.stringify(renewed, null, 2) + "\n", "tasks 仍未回写 plugin-auth.json");
 });
 
 test("铁律 2：/api/state、/api/jobs、/api/history、守护日志零凭据泄漏", async () => {
@@ -539,25 +534,30 @@ test("铁律 2：/api/state、/api/jobs、/api/history、守护日志零凭据�
 });
 
 test("/api/history 记录该轮；job 结束后自动快照回填 /api/state", async () => {
-  // finalize（落历史）由 watchJobTick 在 job 结束后触发 —— 等它落齐
+  // finalize（落历史）由 watchJobTick 在 job 结束后触发 —— 等 job1 的 4 行落齐
   await waitFor(async () => {
     const hist = (await api.json(api.get("/api/history?limit=200"))).data;
-    return hist.rows.filter((r) => r.jobId === job1Id).length >= 6;
-  }, 15000, "history 落齐 6 行");
+    return hist.rows.filter((r) => r.jobId === job1Id).length >= 4;
+  }, 15000, "history 落齐 4 行");
 
   const hist = (await api.json(api.get("/api/history?limit=200"))).data;
   const rows = hist.rows.filter((r) => r.jobId === job1Id);
-  assert.equal(rows.length, 6, "每个账号×腿一行");
-  assert.equal(rows.filter((r) => r.leg === "growth" && r.state === "ok").length, 2);
+  assert.equal(rows.length, 4, "UID_OK 3 腿 + UID_EXP 1 条 skip");
+  assert.equal(rows.filter((r) => r.leg === "growth" && r.state === "ok").length, 1);
+  assert.equal(rows.filter((r) => r.uid === UID_EXP && r.state === "skip").length, 1);
   assert.ok(rows.every((r) => typeof r.at === "string" && !Number.isNaN(Date.parse(r.at))), "history.at 应为 ISO 串（stats 口径）");
-  assert.ok(rows.some((r) => r.uid === UID_EXP && r.detail.includes("+100")));
   // trigger 口径（真实引擎端到端）：手动 /api/run 的行 = manual；
   // 排程行的 schedule 拼写由 tests-shell/history-trigger.test.mjs 钉死
   assert.ok(rows.every((r) => r.trigger === "manual"), `手动运行的历史行 trigger=manual，实际：${JSON.stringify([...new Set(rows.map((r) => r.trigger))])}`);
 
+  // job1 (+820) + 宿主续期后的 job2 (+100) = 920，runs = 2
+  await waitFor(async () => {
+    const s = (await api.json(api.get("/api/state"))).data;
+    return s.stats.runs >= 2 && s.stats.creditsToday === 920;
+  }, 15000, "stats 累加两轮总积分 920");
   const st = (await api.json(api.get("/api/state"))).data;
   assert.equal(st.stats.creditsToday, 920);
-  assert.equal(st.stats.runs, 1);
+  assert.equal(st.stats.runs, 2);
 
   // 自动快照（finalizeJob → refreshSnapshots，经注入 fetch）
   await waitFor(async () => {
@@ -734,9 +734,9 @@ test("风控红线：全程任意两次上游调用间隔 ≥1000ms（假时钟�
 
   const kinds = new Set(sseEvents.map((e) => e.kind));
   assert.ok(kinds.has("job") && kinds.has("step") && kinds.has("log"), `SSE kinds: ${[...kinds]}`);
-  const doneEv = sseEvents.find((e) => e.kind === "job" && e.job?.state === "done");
+  const doneEv = sseEvents.find((e) => e.kind === "job" && e.job?.id === job1Id && e.job?.state === "done");
   assert.ok(doneEv, "SSE 应广播 job 收尾");
-  assert.equal(doneEv.job.totals.credit, 920);
+  assert.equal(doneEv.job.totals.credit, 820);
   const stepEv = sseEvents.find((e) => e.kind === "step");
   assert.ok(stepEv.jobId && stepEv.step.uid && stepEv.step.leg && stepEv.step.state, "step 事件字段齐全");
   const logEv = sseEvents.find((e) => e.kind === "log");

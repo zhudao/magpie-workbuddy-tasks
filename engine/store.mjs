@@ -231,6 +231,8 @@ function mergeRefreshPatch(raw, acctKey, patch) {
 }
 
 // saveAccountRefresh(cfg, acctKey, patch, opts?) -> void
+// **@deprecated（Issue #20）**：单一刷新者策略下，daemon 与 runner 不再调用本函数回写
+// plugin-auth.json（刷新统一由 magpie 宿主 workbuddy-auth 独占）；保留原语与单测仅作兼容。
 //
 // 读-改-写：只把 patch 里出现的 TOKEN_FIELDS 盖进 acctKey 那一条，其余字段
 // （包括未知字段）与所有兄弟条目（其它 provider / 其它账号）原样保留；tmp +

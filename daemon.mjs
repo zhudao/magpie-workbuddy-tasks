@@ -79,9 +79,9 @@ import { beijingDateKey, beijingHour, DEFAULT_GAP_MS, MIN_UPSTREAM_GAP_MS } from
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const VERSION = (() => {
   try {
-    return String(JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8")).version || "0.4.12")
+    return String(JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8")).version || "0.4.13")
   } catch {
-    return "0.4.12"
+    return "0.4.13"
   }
 })()
 
@@ -1542,12 +1542,11 @@ export async function startDaemon(opts = {}) {
   if (!existsSync(settingsFile)) saveSettings()
 
   // ---- 全局节流器（铁律 4 的唯一归属，本进程仅此一个） -----------------------
-  // 所有打上游的路径共用它：job 腿（runner → engine/tasks|travel）、token 临期
-  // 刷新（runner._maybeRefresh → refreshAccount）、快照刷新（finalizeJob 之后与
-  // GET /api/state?refresh= → refreshSnapshots）、手动操作（/api/task/claim、
-  // /api/task/accept、/api/checkin → engineOpts()）。此前各路径各自维护节奏
-  // （固定 sleep + 各自的 engine ctx），等待窗一旦重叠就贴着发 —— e2e 抓到的
-  // 0ms 间隔正是 finalizeJob→refreshSnapshots 撞上手动 claim。spacer 记录
+  // 所有打上游的路径共用它：job 腿（runner → engine/tasks|travel）、快照刷新
+  //（finalizeJob 之后与 GET /api/state?refresh= → refreshSnapshots）、手动操作
+  //（/api/task/claim、/api/task/accept、/api/checkin → engineOpts()）。此前各路径
+  // 各自维护节奏（固定 sleep + 各自的 engine ctx），等待窗一旦重叠就贴着发 —— e2e
+  // 抓到的 0ms 间隔正是 finalizeJob→refreshSnapshots 撞上手动 claim。spacer 记录
   // 「上次上游调用放行时刻」并排队串行：并发入口后者等待，绝不在途并行。
   // engine 缺 makeSpacer（老引擎/测试假引擎）时降级为 null，行为与旧版一致。
   const upstreamSpacer =
@@ -1564,25 +1563,13 @@ export async function startDaemon(opts = {}) {
     // 与列表同源（纯国内版口径）：只把 provider==="workbuddy" 的账号交给引擎，
     // 国际版绝不进任何 job（runner 内部的 eligibleAccounts 是第二道 cn 过滤）。
     loadAccounts: () => loadAccountsCn(),
-    // 铁律 3：token 刷新后原子回写 plugin-auth.json（engine/store.saveAccountRefresh），
-    // 保证 magpie 社区插件与我们用的是同一对凭据。
-    // B3：store 的写前竞态复查发现「第三方（magpie 宿主/导入确认）刚并发改写过
-    // plugin-auth.json」时经 onConflict 在这里留显式日志（daemon 的日志出口），
-    // 绝不静默丢弃；连续两轮不符时 store 抛 WB_AUTH_WRITE_CONFLICT，runner 会把
-    // 该账号这一步记为「刷新成功但回写失败」（job.log 可见），下次刷新自然重试。
-    saveRefresh: (acctKey, patch) => {
-      const save = engine?.store?.saveAccountRefresh
-      if (typeof save !== "function") {
-        throw new Error("引擎未提供 saveAccountRefresh（engine/store.mjs），拒绝回写凭据")
-      }
-      return save(cfgDir, acctKey, patch, {
-        onConflict: (info) =>
-          log(
-            `[auth] ${acctKey} plugin-auth.json 检测到并发写（第 ${info?.attempt} 轮写前复查不符` +
-              `${info?.stage === "giveup" ? "，放弃本次回写" : "，重读后重试"}）：` +
-              `第三方可能刚轮换过 refresh token，已按新文档为准，避免覆盖新凭据`,
-          ),
-      })
+    // 铁律 3（单一刷新者策略，Issue #20）：tasks 独立守护进程绝不刷新 refresh token，
+    // 也绝不因刷新回写 plugin-auth.json（刷新统一由 magpie 宿主 workbuddy-auth 独占）。
+    // 保留硬拒绝回调，防止任何旧路径或外部调用误触回写。
+    saveRefresh: (acctKey) => {
+      const msg = `[auth] 拒绝回写 plugin-auth.json（acctKey=${acctKey}）：tasks 不刷新 refresh token（Issue #20）`
+      log(msg)
+      throw Object.assign(new Error(msg), { code: "WB_REFRESH_DISABLED" })
     },
     // settings 动态读取（getter：spread 进 legOpts 时取当前值，改设置对下一个
     // job 生效）。经 upstreamGapMs() 收敛：runner 的腿间 sleep 与 daily 上报的
