@@ -1,5 +1,18 @@
 # 更新日志
 
+## 0.4.14 — 2026-12-16
+
+**新增「体验 WorkBuddy 『发现应用』」（`Buddy_APP_Click`）一键自动化支持**。
+
+### 新功能与任务引擎升级
+
+- **支持 `Buddy_APP_Click`（`engine/constants.mjs`）**：
+  - 将 `Buddy_APP_Click`（「体验 WorkBuddy 『发现应用』」，`rewardCredit: 50` / `rewardEnergy: 5`）收录至 `TASK_SPECS`，复用 `kind: "buddy5"`（`5.12.3` 桌面指纹 + 5 连 `buddyapp_*` 埋点链）自动接取、点亮并领奖。
+
+### 自查
+
+- 全量测试 **752** 项用例（93 suites）全部通过（新增 `tests/taskkind.test.mjs`、`tests/pipeline.test.mjs` 的 `Buddy_APP_Click` 回归用例），并在 NAS Magpie 容器完成实机单任务验证（接取 → 点亮 1/1 → 领奖 +50 积分 / +5 能量）。
+
 ## 0.4.13 — 2026-12-14
 
 **彻底修复 `daemon.mjs` 与 `workbuddy-auth` 并发消耗同一把轮换 refresh token 触发 `12153 invalid_grant: refresh token revoked` 导致整号撤销的问题（closes #20）**。

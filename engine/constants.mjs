@@ -94,6 +94,7 @@ export const TASK_SPECS = {
   Expert_lighthouse: { kind: "lighthouse", target: 1, reward: 100, name: "轻量云专家使用" },
   Buddy_App: { kind: "buddy5", target: 1, reward: 100, name: "进入 Buddy 应用" },
   Buddy_App_QQ: { kind: "buddy5", target: 1, reward: 100, name: "企鹅教师助手" },
+  Buddy_APP_Click: { kind: "buddy5", target: 1, reward: 50, name: "体验 WorkBuddy 「发现应用」" },
   Hp_Appearance: { kind: "skin", target: 1, reward: 100, name: "应用主题外观" },
   chat_5: { kind: "chat", target: 5, reward: 100, name: "发起 5 次对话" },
   "Model_chat_GLM5.2": { kind: "glmchat", target: 1, reward: 100, name: "体验 GLM-5.2" },

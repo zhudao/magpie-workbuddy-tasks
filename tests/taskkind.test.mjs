@@ -220,6 +220,23 @@ test("resolveTaskKind：canAccept/canLight 状态矩阵（六类任务 × 四种
   const buddy = resolveTaskKind({ code: "Buddy_App", jumpUrl: "", acceptStatus: "accepted", taskType: "single" });
   assert.equal(buddy.kind, "buddy5");
   assert.equal(buddy.canLight, true, "Buddy_App 5 连已可点亮");
+  const buddyClick = resolveTaskKind({
+    code: "Buddy_APP_Click",
+    jumpUrl: "workbuddy://home?openBuddySwitcher=true",
+    acceptStatus: "not_accepted",
+    taskType: "single",
+  });
+  assert.equal(buddyClick.source, "spec");
+  assert.equal(buddyClick.kind, "buddy5");
+  assert.equal(buddyClick.unforgeable, false);
+  assert.equal(buddyClick.desktopOnly, false);
+  assert.equal(buddyClick.canAccept, true, "Buddy_APP_Click 可接取");
+  assert.equal(buddyClick.canLight, false, "not_accepted 的 Buddy_APP_Click 需先接取");
+  assert.equal(
+    resolveTaskKind({ code: "Buddy_APP_Click", jumpUrl: "", acceptStatus: "accepted", taskType: "single" }).canLight,
+    true,
+    "accepted 的 Buddy_APP_Click 5 连可点亮",
+  );
   assert.equal(resolveTaskKind({ code: "RichMeow_Chat", jumpUrl: "" }).desktopOnly, false);
   const rich = resolveTaskKind({ code: "RichMeow_Chat", jumpUrl: "", acceptStatus: "accepted", taskType: "single" });
   assert.equal(rich.kind, "richmeow");

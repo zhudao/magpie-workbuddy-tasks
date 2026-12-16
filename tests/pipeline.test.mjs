@@ -620,6 +620,32 @@ test("流水线：Buddy_App_QQ 已解锁 —— 接取 → 5.12.3 桌面 5 连 �
   assert.equal(rep.body[0].ideVersion, "5.12.3");
 });
 
+test("流水线：Buddy_APP_Click（体验 WorkBuddy「发现应用」）—— 接取 → 5.12.3 桌面 5 连 → 领奖 +50", async () => {
+  const clock = fakeClock(localTime(2026, 12, 16, 10, 0));
+  const backend = wbBackend({
+    clock,
+    tasks: [task("Buddy_APP_Click", {
+      title: "体验 WorkBuddy 「发现应用」",
+      status: "not_accepted",
+      target: 1,
+      reward: 50,
+      reward_energy: 5,
+      jump_url: "workbuddy://home?openBuddySwitcher=true",
+    })],
+    litRules: { buddyapp_bindaccount_skip_click: "Buddy_APP_Click" },
+  });
+  const res = await runGrowthTasks(makeAcct(), {
+    now: clock.now, sleep: clock.sleep, fetch: backend.fetchImpl, gap: GAP, mpTasks: false, travel: false,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.earnedCredit, 50);
+  assert.deepEqual(backend.state.claims, ["Buddy_APP_Click"]);
+  const rep = backend.calls.find((c) => c.path === "/v2/report");
+  assert.ok(rep && rep.body.length === 5);
+  assert.equal(rep.headers["User-Agent"], "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0");
+  assert.equal(rep.body[0].ideVersion, "5.12.3");
+});
+
 test("流水线：wb_finder_follow 触发 subscribe-task/status 同步并自动领奖", async () => {
   const clock = fakeClock(localTime(2026, 9, 15, 10, 0));
   const backend = wbBackend({
