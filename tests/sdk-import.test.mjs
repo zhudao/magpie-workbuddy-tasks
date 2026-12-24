@@ -13,7 +13,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { importPluginSdk, SDK_IMPORT_TIMEOUT_MS } from "../index.mjs";
+import { _internal } from "../index.mjs";
+
+const { importPluginSdk, SDK_IMPORT_TIMEOUT_MS } = _internal;
 
 test("SDK 守卫：超时上限是 6s，且默认值对外可见（给容器里 20s 预算留足余量）", () => {
   assert.equal(SDK_IMPORT_TIMEOUT_MS, 6000);
@@ -26,7 +28,7 @@ test("SDK 守卫：导入一直不返回 → 到时就返回 ok:false（不阻�
   const dt = Date.now() - t0;
   assert.equal(r.ok, false, "超时必须是 ok:false");
   assert.match(r.why, /超过 60ms/);
-  assert.match(r.why, /跳过工具注册/);
+  assert.match(r.why, /改用原生 JSON Schema 注册工具/);
   assert.ok(dt >= 50 && dt < 1500, `应在超时附近返回，实测 ${dt}ms`);
 });
 
@@ -38,7 +40,8 @@ test("SDK 守卫：导入抛错（如 Cannot find package）→ ok:false 且带�
     },
   });
   assert.equal(r.ok, false);
-  assert.match(r.why, /加载 @opencode-ai\/plugin 失败/);
+  assert.match(r.why, /未加载到 @opencode-ai\/plugin/);
+  assert.match(r.why, /改用原生 JSON Schema 注册工具/);
   assert.match(r.why, /Cannot find package/);
 });
 

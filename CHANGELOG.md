@@ -1,5 +1,24 @@
 # 更新日志
 
+## 0.4.15 — 2026-12-23
+
+**宿主未提供 `@opencode-ai/plugin` 时自动回退为原生 JSON Schema 注册全部 8 个 MCP 工具（合入 PR #21 并补充安全与契约加固）**。
+
+### 修复与加固
+
+- **原生 JSON Schema 工具注册回退（PR #21 by `@huangx3137-png`）**：
+  - `index.mjs`：新增最小 `plainSchema()` / `plainArgs()` 构造器，与 zod 宿主共用同一份参数声明；当宿主未提供 `@opencode-ai/plugin` 时照常注册 8 个 `workbuddy_tasks_*` 工具。
+- **收敛入口模块顶层导出（`index.mjs`）**：
+  - 移除 `plainSchema`、`plainArgs` 与既有 `importPluginSdk` 的顶层 `export`，统一经 `_internal` 暴露给测试，确保入口顶层仅导出 `WorkBuddyTasksPlugin` 一个函数，避免 Magpie `servers(mod)` 把辅助函数误当作插件工厂调用。
+- **修正回退日志文案（`index.mjs`、`tests/sdk-import.test.mjs`）**：
+  - 统一输出「改用原生 JSON Schema 注册工具」，消除此前“未注册/跳过注册”与“改用 JSON Schema 注册”自相矛盾的提示；SDK 加载成功但缺失 `tool`/`tool.schema` 时亦补充回退日志。
+- **非 zod 宿主数组参数显式校验（`index.mjs`）**：
+  - 新增 `checkOptArrayArgs()`，在 `workbuddy_tasks_run`（`uids`/`legs`/`codes`）、`workbuddy_tasks_streak`、`workbuddy_tasks_campaign`、`workbuddy_tasks_unfreeze`（`uids`）中显式拒绝非数组值，避免误传字符串时静默省略字段导致执行全量账号。
+
+### 自查
+
+- 本地测试 **758** 项用例全部通过（含新增 `tests/tool-args.test.mjs` 6 项回归；`tests-e2e/full-loop.test.mjs` 并发超时后单独复跑 14/14 通过），并在 NAS Magpie 容器完成实机验证（容器重启 1s 就绪、`daemon.json` `host: "0.0.0.0"`、`/mcp/magpie/tools` 8 个工具在线、`workbuddy_tasks_status` 与非法参数拦截均正常，`magpie-bun 1.4.5` 下无 SDK 回退路径验证通过）。
+
 ## 0.4.14 — 2026-12-16
 
 **新增「体验 WorkBuddy 『发现应用』」（`Buddy_APP_Click`）一键自动化支持**。

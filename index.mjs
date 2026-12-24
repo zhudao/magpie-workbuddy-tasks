@@ -44,7 +44,7 @@ import {
   writeControl,
 } from "./lifecycle.mjs"
 
-const VERSION = "0.4.14"
+const VERSION = "0.4.15"
 const TOOL_PREFIX = "workbuddy_tasks" // 契约 §6 的工具名前缀（magpie 还会加上插件短名前缀）
 
 // 本文件自己的目录（daemon.mjs 与它同目录）
@@ -244,25 +244,28 @@ function fmtTasks(acct) {
 
 // ---- 插件宿主 SDK（@opencode-ai/plugin）的加载守卫 ------------------------------
 //
-// SDK 由 magpie 的插件宿主提供；拿不到就跳过工具注册，生命周期照常工作。
+// OpenCode 系宿主需要 @opencode-ai/plugin 的 zod 构造器；magpie 宿主直接收原生 JSON
+// Schema，拿不到 SDK 时会改用下面的 plainSchema() / plainArgs() 注册工具，生命周期
+// 照常工作。
 // **但这句 import 绝不能拖住插件加载**（2026-11-12 实测的真实故障）：本地文件夹安装
 // 时宿主并没有在磁盘上提供这个包（全盘 find 找不到 `@opencode-ai/plugin`），而 Bun
 // 对缺失的裸导入会**尝试联网自动安装** —— 走代理时能卡到 20s 以上，magpie 随即判
 // 「the plugin's load didn't finish in 20s」，整张插件卡报错。同一环境下也有解析得够快、
-// 只打一行「工具未注册」就继续的时候，所以表现为偶发。
-// 处理：给 import 套一层硬超时；超时就当「宿主没提供」，日志说清楚，照常往下走。
-// 抽成模块级 + 可注入 importer，是为了让 tests/sdk-import.test.mjs 能零网络地钉住
-// 「超时/失败都不阻塞、且后台那条 import 的失败不会变成 unhandledRejection」。
+// 很快回落的情况，所以表现为偶发。
+// 处理：给 import 套一层硬超时；超时就当「宿主没提供」，日志说清楚，改用原生 JSON Schema。
+// 抽成内部函数 + _internal 透传 + 可注入 importer，是为了让 tests/sdk-import.test.mjs 能
+// 零网络地钉住「超时/失败都不阻塞、且后台那条 import 的失败不会变成 unhandledRejection」，
+// 同时避免 magpie 的 servers(mod) 把辅助函数误当插件工厂调用。
 export const SDK_IMPORT_TIMEOUT_MS = 6000
 
-export async function importPluginSdk({
+async function importPluginSdk({
   timeoutMs = SDK_IMPORT_TIMEOUT_MS,
   importer = () => import("@opencode-ai/plugin"),
 } = {}) {
   let timer = null
   const timeout = new Promise((resolve) => {
     timer = setTimeout(
-      () => resolve({ ok: false, why: `加载 @opencode-ai/plugin 超过 ${timeoutMs}ms（宿主未提供 SDK），跳过工具注册` }),
+      () => resolve({ ok: false, why: `加载 @opencode-ai/plugin 超过 ${timeoutMs}ms（宿主未提供 SDK），改用原生 JSON Schema 注册工具` }),
       timeoutMs,
     )
   })
@@ -270,12 +273,64 @@ export async function importPluginSdk({
   const load = Promise.resolve()
     .then(importer)
     .then((mod) => ({ ok: true, mod }))
-    .catch((e) => ({ ok: false, why: `加载 @opencode-ai/plugin 失败，工具未注册：${short(e)}` }))
+    .catch((e) => ({ ok: false, why: `未加载到 @opencode-ai/plugin，改用原生 JSON Schema 注册工具：${short(e)}` }))
   try {
     return await Promise.race([load, timeout])
   } finally {
     if (timer) clearTimeout(timer)
   }
+}
+
+// ---- 原生 JSON Schema 的工具参数（不依赖 @opencode-ai/plugin 的宿主用） ----------
+// magpie 的插件宿主直接收 JSON Schema 作工具参数；只有 OpenCode 系宿主才要求
+// @opencode-ai/plugin 的 zod 构造器。这两个函数给出与上面 optArr/optStr/describe
+// 同名同义的最小实现，让两种宿主的参数声明共用同一份代码。
+// 注意：不要在模块顶层 export 函数（magpie 会把入口文件每个导出的函数都当插件跑），
+// 测试通过 _internal 访问即可。
+function plainSchema() {
+  const node = (data) => ({
+    data,
+    describe(d) {
+      return node({ ...data, description: d })
+    },
+    optional() {
+      return node({ ...data, __optional: true })
+    },
+  })
+  return {
+    string: () => node({ type: "string" }),
+    number: () => node({ type: "number" }),
+    boolean: () => node({ type: "boolean" }),
+    array: (items) => node({ type: "array", items: plainData(items) }),
+  }
+}
+
+function plainData(field) {
+  const { __optional, ...rest } = field?.data ?? {}
+  return rest
+}
+
+function plainArgs(fields) {
+  const properties = {}
+  const required = []
+  for (const [name, field] of Object.entries(fields)) {
+    properties[name] = plainData(field)
+    if (!field?.data?.__optional) required.push(name)
+  }
+  return required.length ? { type: "object", properties, required } : { type: "object", properties }
+}
+
+// 非 zod 宿主（原生 JSON Schema）下宿主不会替插件校验参数类型：
+// 若调用方把数组参数误传成字符串（例如 uids: "u1"），直接忽略会导致守护进程
+// 按「全部可参与账号 / 全部任务」执行。这里显式拒绝非数组值。
+function checkOptArrayArgs(args, names) {
+  for (const name of names) {
+    const val = args?.[name]
+    if (val !== undefined && !Array.isArray(val)) {
+      return `参数错误：${name} 必须是字符串数组（例如 ["值"]）`
+    }
+  }
+  return null
 }
 
 export const WorkBuddyTasksPlugin = async (input, options) => {
@@ -427,34 +482,41 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
   const client = makeDaemonClient(resolveClientInfo, () => ensureOnce(3000).then((r) => r?.info ?? null))
 
   // ---- tool 钩子（契约 §6） ----
-  // SDK 由宿主提供；importPluginSdk 自带硬超时（见模块顶部说明），拿不到就只少工具，
-  // 绝不影响插件加载与看板。
+  // SDK 由宿主提供；importPluginSdk 自带硬超时（见模块顶部说明），拿不到就回退到
+  // 原生 JSON Schema 注册工具，绝不影响插件加载与看板。
   let toolHook = undefined
   try {
     const sdkRes = await importPluginSdk()
     if (!sdkRes.ok) log(sdkRes.why)
     const sdk = sdkRes.mod
     const tool = sdk?.tool
-    const schema = tool?.schema
-    if (typeof tool === "function" && schema) {
-      const optArr = () => schema.array(schema.string()).optional()
-      const optBool = () => schema.boolean().optional()
-      const optNum = () => schema.number().optional()
-      const optStr = () => schema.string().optional()
+    const zodHost = typeof tool === "function" && !!tool?.schema
+    if (sdkRes.ok && !zodHost) {
+      log("未找到 @opencode-ai/plugin 的 tool/schema 导出，改用原生 JSON Schema 注册工具")
+    }
+    // 参数声明只写一份：zod 宿主用 @opencode-ai/plugin 的构造器，其余宿主
+    // （magpie 插件宿主直接收 JSON Schema）用 plainSchema() 的同名最小实现。
+    const s = zodHost ? tool.schema : plainSchema()
+    const optArr = () => s.array(s.string()).optional()
+    const optBool = () => s.boolean().optional()
+    const optNum = () => s.number().optional()
+    const optStr = () => s.string().optional()
+    const reqStr = () => s.string()
 
-      const runTool = (def) =>
-        tool({
-          ...def,
-          async execute(args, ctx) {
-            try {
-              return await def.run(args, ctx)
-            } catch (e) {
-              return `执行失败：${short(e)}${e?.code === "WB_NO_DAEMON" ? "（打开/重开本插件可重新拉起守护进程）" : ""}`
-            }
-          },
-        })
+    const runTool = (def) => {
+      const execute = async (args, ctx) => {
+        try {
+          return await def.run(args, ctx)
+        } catch (e) {
+          return `执行失败：${short(e)}${e?.code === "WB_NO_DAEMON" ? "（打开/重开本插件可重新拉起守护进程）" : ""}`
+        }
+      }
+      return zodHost
+        ? tool({ description: def.description, args: def.args, execute })
+        : { description: def.description, args: plainArgs(def.args), execute }
+    }
 
-      toolHook = {
+    toolHook = {
         // 状态：账号 / 排程 / 当前 job / 今日收益
         [`${TOOL_PREFIX}_status`]: runTool({
           description:
@@ -483,6 +545,8 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
             ),
           },
           run: async (args, ctx) => {
+            const bad = checkOptArrayArgs(args, ["uids", "legs", "codes"])
+            if (bad) return bad
             const body = {}
             if (Array.isArray(args?.uids)) body.uids = args.uids
             if (Array.isArray(args?.legs)) body.legs = args.legs
@@ -507,7 +571,7 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
         [`${TOOL_PREFIX}_wait`]: runTool({
           description: "等待一个 WorkBuddy 任务 job 结束（轮询），返回进度与结算；到时或未找到也如实返回。",
           args: {
-            jobId: schema.string().describe("workbuddy_tasks_run 返回的 job id"),
+            jobId: reqStr().describe("workbuddy_tasks_run 返回的 job id"),
             maxSeconds: optNum().describe("最长等待秒数，默认 45，上限 50"),
           },
           run: async (args, ctx) => {
@@ -558,8 +622,8 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
         [`${TOOL_PREFIX}_claim`]: runTool({
           description: "领取单个 WorkBuddy 成长任务奖励（按任务 code）。批量任务运行中时会拒绝，避免抢限速。",
           args: {
-            uid: schema.string().describe("账号 uid"),
-            code: schema.string().describe("任务 code（workbuddy_tasks_list 里可以看到）"),
+            uid: reqStr().describe("账号 uid"),
+            code: reqStr().describe("任务 code（workbuddy_tasks_list 里可以看到）"),
           },
           run: async (args, ctx) => {
             const uid = String(args?.uid ?? "").trim()
@@ -585,6 +649,8 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
             campaignApp: optBool().describe("是否启用 App 云端真实对话触发，默认跟随设置（false）"),
           },
           run: async (args, ctx) => {
+            const bad = checkOptArrayArgs(args, ["uids"])
+            if (bad) return bad
             const body = {}
             if (Array.isArray(args?.uids)) body.uids = args.uids
             if (args?.campaignApp !== undefined) body.campaignApp = !!args.campaignApp
@@ -612,6 +678,8 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
             campaignApp: optBool().describe("是否启用 App 云端真实对话触发，默认跟随设置（false）"),
           },
           run: async (args, ctx) => {
+            const bad = checkOptArrayArgs(args, ["uids"])
+            if (bad) return bad
             const body = {}
             if (Array.isArray(args?.uids)) body.uids = args.uids
             if (args?.campaignApp !== undefined) body.campaignApp = !!args.campaignApp
@@ -638,6 +706,8 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
             uids: optArr().describe("要解冻的账号 uid 列表（与 uid 二选一）"),
           },
           run: async (args, ctx) => {
+            const bad = checkOptArrayArgs(args, ["uids"])
+            if (bad) return bad
             const body = {}
             if (args?.uid) body.uid = String(args.uid)
             if (Array.isArray(args?.uids)) body.uids = args.uids
@@ -652,12 +722,9 @@ export const WorkBuddyTasksPlugin = async (input, options) => {
           },
         }),
       }
-    } else {
-      log("未找到 @opencode-ai/plugin 的 tool 导出，工具未注册（守护进程生命周期不受影响）")
-    }
   } catch (e) {
-    // 走到这里 = SDK 拿到了但注册工具时出错（拿不到 SDK 已在 importPluginSdk 里记过日志，
-    // 不再重复报同一句）。注册失败不影响生命周期与看板，只少工具。
+    // 走到这里 = 注册工具时出错（拿不到 SDK 已在 importPluginSdk 里记过日志并回退原生 JSON Schema）。
+    // 注册失败不影响生命周期与看板，只少工具。
     log(`注册工具失败（不影响插件加载与看板）：${short(e)}`)
   }
 
@@ -691,6 +758,11 @@ export const _internal = {
   DEFAULT_PORT,
   VERSION,
   TOOL_PREFIX,
+  SDK_IMPORT_TIMEOUT_MS,
+  importPluginSdk,
+  plainSchema,
+  plainArgs,
+  checkOptArrayArgs,
   // 生命周期透传（给 bun test / node --test 用）
   ensureDaemon,
   shutdownDaemon,
