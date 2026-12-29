@@ -1,5 +1,23 @@
 # 更新日志
 
+## 0.4.16 — 2026-12-29
+
+**入口卡「打开看板」改用 Magpie 页面桥接 API `magpie.open(url)`，点击直接拉起系统浏览器或新标签页，失败自动回落复制地址（合入 PR #22 并加固防双击重入）**。
+
+### 新功能与加固
+
+- **页面桥接打开看板（PR #22 by `@takomitkm`）**：
+  - `page/app.js`：`openDashboard()` 优先从 `#dashLink` 点击处理器内**同步**调用 `magpie.open(url)`（Magpie ≥ `v0.1.6983`），保留宿主校验所需的用户激活，绕过 `sandbox="allow-scripts"` 无 `allow-popups` 的弹窗拦截；打开成功后提示「已在浏览器中打开看板。」且不再覆写剪贴板；当旧宿主无 `magpie` / 无 `magpie.open`、调用抛错或 Promise reject 时统一回落 `copyText` 兜底。
+  - `README.md`：前置条件注明 `magpie.open(url)` 需要 Magpie ≥ `v0.1.6983`（旧版本自动降级复制），同步更新「打开看板」引导说明。
+- **防双击冷却与并发重入加固（`page/app.js`、`tests-shell/page-open.test.mjs`）**：
+  - 对齐 Magpie 宿主 `url.open` 500ms 同页冷却（`one link at a time`），在 `openDashboard()` 新增进行中防重入（`openingDashboard`）与成功后 500ms 防双击守卫（`lastOpenedAt`，并防范时钟回拨），避免用户双击时第 2 次点击被宿主冷却拒绝后误走复制降级、覆写剪贴板与成功提示；失败后不进入冷却，支持立即重试。
+  - 将成功提示 `showToast` 移出 `try` 块，并兼容处理 `magpie.open` 返回 `{ ok: false }` 时的降级复制。
+  - 补全 `README.md` 前置条件缺失句号与版本说明；新增 `tests-shell/page-open.test.mjs`（14 项用例，含可控时钟模拟 500ms 冷却与并发重入）。
+
+### 自查
+
+- 全量测试 **772** 项用例全部通过（新增 `tests-shell/page-open.test.mjs` 14 项），并在 NAS Magpie 容器（`v0.1.7946`）完成同步与实机验证。
+
 ## 0.4.15 — 2026-12-23
 
 **宿主未提供 `@opencode-ai/plugin` 时自动回退为原生 JSON Schema 注册全部 8 个 MCP 工具（合入 PR #21 并补充安全与契约加固）**。

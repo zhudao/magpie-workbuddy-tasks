@@ -9,9 +9,9 @@
 复用你在 Magpie 中**已登录**的个人账号，一站式完成成长任务、微信小程序链式任务、运营活动、猫猫旅行、夜猫子、Buddy 盲盒与连登管家，并提供本地可视化看板、北京时间小时排程与 8 个 MCP 智能体工具。
 
 [![GitHub Stars](https://img.shields.io/github/stars/jichie/magpie-workbuddy-tasks?style=flat-square&logo=github&color=f59e0b)](https://github.com/jichie/magpie-workbuddy-tasks/stargazers)
-[![Version](https://img.shields.io/badge/version-0.4.15-10b981?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.16-10b981?style=flat-square)](./CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](./LICENSE)
-[![Tests](https://img.shields.io/badge/tests-758%20passing-success?style=flat-square)](#目录与测试)
+[![Tests](https://img.shields.io/badge/tests-772%20passing-success?style=flat-square)](#目录与测试)
 [![Magpie Plugin](https://img.shields.io/badge/magpie-plugin-6366f1?style=flat-square)](https://usemagpie.ai/docs/zh/plugins)
 
 ```bash
@@ -74,7 +74,7 @@ flowchart LR
 
 ### 前置条件
 
-1. 已安装并运行 **Magpie**。
+1. 已安装并运行 **Magpie**（入口卡「打开看板」通过 `magpie.open(url)` 自动拉起浏览器需要 **Magpie ≥ v0.1.6983**；更旧版本会自动降级为复制看板地址，仍可手动打开）。
 2. 已安装社区认证插件 `@magpie-community/opencode-workbuddy-auth`，并在 Magpie 中登录至少一个 **WorkBuddy 国内版（`workbuddy`）** 个人账号。
 
 ### 安装插件
@@ -100,7 +100,7 @@ magpie plugin add /path/to/magpie-workbuddy-tasks
 ### 上手 5 步走
 
 1. **启用插件**：在 Magpie「插件管理」中启用本插件（本地或升级更新后，需关掉再打开一次插件以重载宿主；「供应商」列表不会出现本插件，属预期行为）。
-2. **打开看板**：点击侧栏「插件 → **WorkBuddy 任务**」入口卡即可访问看板（默认自动推导当前主机 + `4390` 端口；若沙箱拦截弹窗，可复制地址或右键新标签页打开）。
+2. **打开看板**：点击侧栏「插件 → **WorkBuddy 任务**」入口卡里的「打开看板」按钮，会通过 Magpie 页面桥接 API `magpie.open(url)` 在系统浏览器打开独立看板（默认自动推导当前主机 + `4390` 端口）；若自动打开失败（旧版 Magpie、页面未聚焦、调用被拒等），会自动复制看板地址，也可手动复制或右键链接在新标签页打开。
 3. **手动执行**：排程默认关闭。勾选目标账号与任务腿（默认勾选「积分任务 / 连登管家 / 猫猫旅行」），点击 **「批量做任务」** 即可开跑；也可单独点 **「批量接任务」**、**「只领奖」** 或 **「连登管家」**。
 4. **按需细选任务**：展开账号下的「任务明细」勾选具体任务（勾选 = 本轮所有目标账号仅执行这些任务；全不选 = 全部执行）。积分列支持点击 **「明细」** 查看套餐包与按日/按模型用量。
 5. **迁移已有账号（可选）**：若已有 Hub / 旧机器 / 桌面端导出的账号 JSON，可在看板右上角 **「导入 / 导出」** 中预览并确认导入，账号会直接合并写入 Magpie 凭据库。
@@ -355,7 +355,7 @@ magpie plugin add /path/to/magpie-workbuddy-tasks
 └── tests-e2e/         # 全链路集成测试（假上游 + 可注入时钟）
 ```
 
-运行完整测试套件（零真实网络请求，全量 **758** 个用例）：
+运行完整测试套件（零真实网络请求，全量 **772** 个用例）：
 
 ```bash
 npm test
@@ -370,6 +370,7 @@ npm test
 
 完整更新日志见 **[CHANGELOG.md](./CHANGELOG.md)**：
 
+- **0.4.16**（2026-12-29）：合入 PR #22 —— 入口卡「打开看板」改用 Magpie 页面桥接 API `magpie.open(url)`（Magpie ≥ `v0.1.6983`），点击处理器内同步调用保留用户激活、成功直接拉起浏览器且不复制地址，旧宿主或调用被拒自动回落复制降级；并加固 500ms 防双击冷却、并发重入、`{ ok: false }` 降级及 14 项页面单测。
 - **0.4.15**（2026-12-23）：合入 PR #21 —— 宿主未提供 `@opencode-ai/plugin` 时自动回退为原生 JSON Schema 注册全部 8 个 MCP 工具；收敛 `plainSchema` / `plainArgs` / `importPluginSdk` 为非导出函数（统一挂 `_internal`）杜绝 Magpie `servers(mod)` 误调用，修正回退日志矛盾文案，并新增 `checkOptArrayArgs` 拦截非数组 `uids`/`legs`/`codes` 误传。
 - **0.4.14**（2026-12-16）：收录 `Buddy_APP_Click`（「体验 WorkBuddy 『发现应用』」），复用 `buddy5` 5.12.3 桌面 5 连埋点自动接取、点亮并领奖。
 - **0.4.13**（2026-12-14）：修复 `daemon.mjs` 与 `workbuddy-auth` 共用 `plugin-auth.json` 并发消耗同一把轮换 refresh token 触发 `12153 invalid_grant: refresh token revoked` 导致整号撤销的问题（#20）—— 实行单一刷新者策略，移除 `refreshHeaders`、将 `refreshAccount` 与 `saveRefresh` 收口为硬闸门、仅消费 `access` token（缺失/过期跳过等待宿主续期），并补充多账号长任务途中只读重读磁盘凭据以自动衔接 `workbuddy-auth` 续期。

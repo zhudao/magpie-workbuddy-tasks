@@ -6,6 +6,7 @@
 // 'providers:list' 也不调），账号信息只做静态说明。
 // 可用的宿主 API（按防御式写法消费，形状不确定时全部静默降级）：
 //   magpie.ready / magpie.theme / magpie.onTheme / magpie.options.get() / magpie.onAction
+//   magpie.open(url)（Magpie ≥ v0.1.6983；旧宿主没有这个函数，打开看板回落复制地址）
 // 主题：跟随宿主 data-theme；本卡的增量样式（style.css）与看板同一套 token。
 (function () {
   "use strict";
@@ -186,28 +187,49 @@
     });
   }
 
-  // magpie 的 iframe 只有 sandbox="allow-scripts"，没有 allow-popups：
-  // window.open / target="_blank" 会被浏览器静默拦掉。这里先诚实地试一次，
-  // 被拦就把地址复制好并给出下一步——绝不让点击「没反应」。
-  // 右键链接 →「在新标签页中打开」不受脚本弹窗限制，是另一条可靠路径。
-  function openDashboard(e) {
+  var OPEN_COOLDOWN_MS = 500;
+  var openingDashboard = false;
+  var lastOpenedAt = 0;
+
+  // magpie 的 iframe 只有 sandbox="allow-scripts"，没有 allow-popups：window.open /
+  // target="_blank" 会被浏览器静默拦掉。走宿主页面桥接 API magpie.open(url)（Magpie
+  // ≥ v0.1.6983）：宿主会校验外部 http(s)/页面可见/焦点与用户激活，再在系统浏览器打开，
+  // 成功 resolve { ok: true }、拒绝时 reject。要求从点击处理器里同步发起（调用前不做
+  // 任何 await/异步操作），否则用户激活会丢失。旧宿主没有该函数、或调用抛错/reject 时，
+  // 一律回落到复制地址（不让点击「没反应」）；成功打开后不再复制。
+  // 宿主同页冷却 500ms（one link at a time）：进行中或 500ms 内刚成功打开时忽略重复
+  // 点击，避免双击触发冷却拒绝并误覆写剪贴板与成功提示。
+  async function openDashboard(e) {
     if (e) e.preventDefault();
     var url = currentUrl();
-    var win = null;
-    try {
-      win = window.open(url, "_blank", "noopener,noreferrer");
-    } catch (err) {
-      win = null;
-    }
-    if (win) {
-      showToast("已在新窗口打开看板。", true);
-      return;
+    var mp = window.magpie;
+    if (mp && typeof mp.open === "function") {
+      if (openingDashboard) return;
+      var elapsed = Date.now() - lastOpenedAt;
+      if (lastOpenedAt > 0 && elapsed >= 0 && elapsed < OPEN_COOLDOWN_MS) return;
+      openingDashboard = true;
+      var opened = false;
+      try {
+        var res = await mp.open(url);
+        if (!res || res.ok !== false) {
+          lastOpenedAt = Date.now();
+          opened = true;
+        }
+      } catch (err) {
+        /* 宿主拒绝 / 打开失败 → 继续走复制降级 */
+      } finally {
+        openingDashboard = false;
+      }
+      if (opened) {
+        showToast("已在浏览器中打开看板。", true);
+        return;
+      }
     }
     copyText(url, function (ok) {
       showToast(
         ok
-          ? "magpie 沙箱不允许弹新窗口：地址已复制，粘贴到浏览器新标签页即可；也可右键「打开看板」→ 在新标签页中打开。"
-          : "magpie 沙箱不允许弹新窗口：请复制上方地址，或右键「打开看板」→ 在新标签页中打开。",
+          ? "无法自动打开浏览器，地址已复制。"
+          : "无法自动打开浏览器，请手动复制地址。",
         ok,
       );
     });
