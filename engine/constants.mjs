@@ -20,12 +20,13 @@ export const CN_CHAT_DOMAIN = "copilot.tencent.com";
 export const CHAT_FALLBACK_BASE = "https://www.workbuddy.cn";
 
 // ---- 出站身分（wb_identity.DESKTOP_UA_CN 等）-------------------------------
-// 国内版桌面端：2026-12 对照 WorkBuddy CN 5.12.3、内置 CLI 2.181.0；
+// 国内版桌面端：2026-12-20 对照 WorkBuddy CN 5.13.2、内置 CLI 2.185.0
+// （对齐 @magpie-community/opencode-workbuddy-auth 当前指纹，win32-x64 releaseDate）；
 // 第二段按国内版是 WorkBuddy（国际版是 workbuddy-ai）。
-export const DESKTOP_VERSION_CN = "5.12.3";
-export const DESKTOP_UA_CN = "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0";
-export const DESKTOP_COMMIT_CN = "ecf7b820832c1ea9d8139651012fe64f67514636";
-export const DESKTOP_RELEASE_DATE_CN = 1796233767233;
+export const DESKTOP_VERSION_CN = "5.13.2";
+export const DESKTOP_UA_CN = "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0";
+export const DESKTOP_COMMIT_CN = "396a5079cb16c7d9d49ab5d5883f41eebff8c92c";
+export const DESKTOP_RELEASE_DATE_CN = 1797426483995; // 2026-12-16T13:08:03.995Z
 // 小程序多次对话任务（Sequential_Tasks_3 / Sequential_Tasks_6）单条上报节流间隔：
 // 避免 5/10 条一次性打包被风控回滚（claim 400）。
 export const MP_CHAT_PACE_MS = 45000;
@@ -33,7 +34,7 @@ export const MP_CHAT_PACE_MS = 45000;
 export const BILLING_UA_CN = `WorkBuddy/${DESKTOP_VERSION_CN}`;
 // 领奖 web 回退的浏览器 UA（Electron 37 / Chromium 138.0.7204.251）。
 export const WEB_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.12.3 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36";
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.13.2 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36";
 
 // ---- 刷新（@deprecated，Issue #20）-----------------------------------------
 // 单一刷新者策略：tasks 独立进程不再调用 refresh 端点，统一由 magpie 宿主的

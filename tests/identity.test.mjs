@@ -36,8 +36,8 @@ test("chatHeaders：键名大小写逐字一致（桌面端 CN 头族）", () =>
 test("chatHeaders：取值与 hub 桌面 CN 分支一致", () => {
   const acct = makeAcct({ access: "tok123", domain: "my.domain.example" });
   const h = chatHeaders(acct);
-  assert.equal(h["X-IDE-Version"], "5.12.3");
-  assert.equal(h["User-Agent"], "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0");
+  assert.equal(h["X-IDE-Version"], "5.13.2");
+  assert.equal(h["User-Agent"], "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0");
   assert.equal(h["X-Agent-Intent"], "craft");
   assert.equal(h["X-Agent-Purpose"], "conversation");
   assert.equal(h["X-Agent-Type"], "main");
@@ -94,7 +94,7 @@ test("billingHeaders：X-Machine-ID/X-Session-ID 按账号派生且互不相同"
   assert.equal(h["X-Machine-ID"], deriveId(acct.uid, "machine"));
   assert.equal(h["X-Session-ID"], deriveId(acct.uid, "session"));
   assert.notEqual(h["X-Machine-ID"], h["X-Session-ID"]);
-  assert.equal(h["User-Agent"], "WorkBuddy/5.12.3");
+  assert.equal(h["User-Agent"], "WorkBuddy/5.13.2");
   assert.equal(h["X-Product"], "SaaS");
   assert.equal(h["X-No-Enterprise-Id"], "1");
   assert.equal(h["X-Domain"], "copilot.tencent.com");

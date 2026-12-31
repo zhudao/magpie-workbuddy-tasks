@@ -171,7 +171,7 @@ test("流水线：Buddy_App 5 连上报（桌面头）并领奖", async () => {
   const report = backend.calls.find((c) => c.path === "/v2/report");
   assert.ok(report, "必须有 /v2/report");
   assert.equal(report.body.length, 5, "Buddy_App 一次上报 5 条事件");
-  assert.equal(report.headers["User-Agent"], "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0");
+  assert.equal(report.headers["User-Agent"], "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0");
 });
 
 test("流水线：任意两次上游调用间隔 ≥ 1000ms（假时钟断言）", async () => {
@@ -616,8 +616,8 @@ test("流水线：Buddy_App_QQ 已解锁 —— 接取 → 5.12.3 桌面 5 连 �
   assert.deepEqual(backend.state.claims, ["Buddy_App_QQ"]);
   const rep = backend.calls.find((c) => c.path === "/v2/report");
   assert.ok(rep && rep.body.length === 5);
-  assert.equal(rep.headers["User-Agent"], "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0");
-  assert.equal(rep.body[0].ideVersion, "5.12.3");
+  assert.equal(rep.headers["User-Agent"], "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0");
+  assert.equal(rep.body[0].ideVersion, "5.13.2");
 });
 
 test("流水线：Buddy_APP_Click（体验 WorkBuddy「发现应用」）—— 接取 → 5.12.3 桌面 5 连 → 领奖 +50", async () => {
@@ -642,8 +642,8 @@ test("流水线：Buddy_APP_Click（体验 WorkBuddy「发现应用」）—— 
   assert.deepEqual(backend.state.claims, ["Buddy_APP_Click"]);
   const rep = backend.calls.find((c) => c.path === "/v2/report");
   assert.ok(rep && rep.body.length === 5);
-  assert.equal(rep.headers["User-Agent"], "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0");
-  assert.equal(rep.body[0].ideVersion, "5.12.3");
+  assert.equal(rep.headers["User-Agent"], "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0");
+  assert.equal(rep.body[0].ideVersion, "5.13.2");
 });
 
 test("流水线：wb_finder_follow 触发 subscribe-task/status 同步并自动领奖", async () => {
@@ -712,7 +712,7 @@ test("流水线：Sequential_Tasks_7 发送 8 条桌面链并走桌面指纹/桌
   assert.deepEqual(marketQueries, ["测试动态专家"]);
   const st7Report = backend.calls.find((c) => c.path === "/v2/report" && Array.isArray(c.body) && c.body.length === 8);
   assert.ok(st7Report, "Sequential_Tasks_7 一次上报 8 条事件");
-  assert.equal(st7Report.headers["User-Agent"], "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0");
+  assert.equal(st7Report.headers["User-Agent"], "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0");
   assert.equal(st7Report.headers["X-Domain"], "copilot.tencent.com");
   const exEv = backend.state.reports.find((e) => e.eventCode === "expert_actual_use");
   assert.equal(exEv?.id, "ex_Dynamic99");

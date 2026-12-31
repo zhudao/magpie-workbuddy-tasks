@@ -202,7 +202,7 @@ function campaignStub(opts = {}, clock = fakeClock(NOW)) {
         }
         return respond(200, { code: 0, data: {} });
       }
-      if (String(headers["User-Agent"] ?? "") === DESKTOP_UA_CN || String(headers["User-Agent"] ?? "").includes("WorkBuddy/5.12.3")) {
+      if (String(headers["User-Agent"] ?? "") === DESKTOP_UA_CN || String(headers["User-Agent"] ?? "").includes("WorkBuddy/5.13.2")) {
         reports.push({ kind: "desktop", events, headers, host: u.host });
         for (const e of events) {
           if (e.eventCode === "playbook_prompt_send" && e.id === "cnb-content-calendar") completeTask("desktop_same");

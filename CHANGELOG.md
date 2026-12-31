@@ -1,5 +1,26 @@
 # 更新日志
 
+## 0.4.17 — 2026-12-30
+
+**同步国内版桌面客户端指纹至 WorkBuddy `5.13.2` / CLI `2.185.0`（合入 PR #23）**。
+
+### 变更
+
+- **国内版客户端指纹升级（PR #23 by `@AyzRuoshui`）**：
+  - `engine/constants.mjs`：对齐 `@magpie-community/opencode-workbuddy-auth` 当前指纹，减少同一账号在 `workbuddy-auth` 与 `magpie-workbuddy-tasks` 之间的版本画像差异：
+    - `DESKTOP_VERSION_CN`：`"5.12.3"` → `"5.13.2"`
+    - `DESKTOP_UA_CN`：`"WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"` → `"WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"`
+    - `DESKTOP_COMMIT_CN`：`"ecf7b820832c1ea9d8139651012fe64f67514636"` → `"396a5079cb16c7d9d49ab5d5883f41eebff8c92c"`
+    - `DESKTOP_RELEASE_DATE_CN`：`1796233767233` → `1797426483995`（`win32-x64`，`2026-12-16T13:08:03.995Z`）
+    - `WEB_UA`：`WorkBuddy/5.12.3` → `WorkBuddy/5.13.2`（Electron `37.10.3` / Chrome `138.0.7204.251` 不变）
+    - `BILLING_UA_CN` 动态派生自 `DESKTOP_VERSION_CN`，同步为 `WorkBuddy/5.13.2`。
+  - `tests/identity.test.mjs`、`tests/campaign.test.mjs`、`tests/template-scenes.test.mjs`、`tests/pipeline.test.mjs`：同步对应断言期望值。
+  - 暂未引入 `X-Agent-Runtime: local-agent`，留待实测后另行评估。
+
+### 自查
+
+- 全量测试 **772** 项用例全部通过（95 suites），并通过 `node --check` 语法检查；已同步至 NAS Magpie 容器完成守护进程自动重启与运行时 `5.13.2` / `CLI/2.185.0` 请求头核验。
+
 ## 0.4.16 — 2026-12-29
 
 **入口卡「打开看板」改用 Magpie 页面桥接 API `magpie.open(url)`，点击直接拉起系统浏览器或新标签页，失败自动回落复制地址（合入 PR #22 并加固防双击重入）**。
